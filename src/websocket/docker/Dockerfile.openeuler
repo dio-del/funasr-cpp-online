@@ -145,14 +145,23 @@ WORKDIR /workspace
 #   libstdc++    -> libstdc++.so.6（二进制 + libonnxruntime.so 需要）
 #   libgcc       -> libgcc_s.so.1（libonnxruntime.so 的 DT_NEEDED）
 #   alsa-lib     -> 本地构建可能启用 portaudio（CI 用 -DENABLE_PORTAUDIO=OFF）
-#   ffmpeg       -> libavutil/libavcodec/libavformat/libswresample
-#                   （funasr 库在 ENABLE_FFMPEG=ON 时链接它们，见
-#                    src/onnxruntime/src/CMakeLists.txt）
-#                   用发行版原生包而非拷贝 Ubuntu 编的 .so，保证 ABI 对齐
 #   ca-certificates -> 系统 CA 信任库（noarch 包）
 #
 # NOTE: libgcc 是 libstdc++ 的硬依赖，只提供 libgcc_s.so.1 这类运行时文件，
 #       不含编译器，无法也不应移除。
+#
+# NOTE: 刻意**不装** ffmpeg。理由有二：
+#   1. 它根本没被链接。src/onnxruntime/CMakeLists.txt 里是
+#      option(ENABLE_FFMPEG "..." OFF)，默认关闭，且没有任何构建流程
+#      传 -DENABLE_FFMPEG=ON。所以 libavutil/libavcodec 根本不在
+#      二进制的 DT_NEEDED 里。Ubuntu 镜像同样不带 ffmpeg 运行时库。
+#   2. 代价极大。openEuler 的 ffmpeg-libs 硬依赖 libX11/libcairo/libvpx/
+#      libx264/gtk3/qt5/python3/mesa/ghostscript… 实测依赖闭包
+#      **357 个包**，其中还混进了 shadow-subid-devel —— 既让镜像臃肿，
+#      又会直接触发 CI 的「运行镜像不得含 -devel 包」断言。
+#      去掉 ffmpeg 后闭包降到 68 个包。
+#      若将来确实要开 ENABLE_FFMPEG，需在此处把 ffmpeg 加回来，
+#      并同步给 CI 的 test-image-openeuler 补上 libav* 的存在性检查。
 #
 # NOTE: 刻意**不装** openblas。核查结论：
 #   - onnxruntime 的 DT_NEEDED 里没有 libopenblas，BLAS/GOMP/gfortran 符号数为 0
@@ -161,8 +170,7 @@ WORKDIR /workspace
 #   - openEuler 的 openblas 包会**反向依赖 openblas-devel**（SONAME 符号链接
 #     放在 devel 里），还会拖进 pkgconf / libgfortran / libgomp / *-srpm-macros，
 #     直接破坏「运行镜像不含开发包」这一目标
-#   实测依赖闭包：含 openblas = 48 包（命中 openblas-devel）；
-#                 去 openblas = 28 包，零编译器/开发包。
+#   实测依赖闭包：含 openblas 时会命中 openblas-devel；去掉后零开发包。
 #
 # NOTE: 刻意**不装** openssl-libs。镜像里的 OpenSSL 由 builder 阶段的
 #       3.6.1 源码编译产物提供（libssl.so.3 / libcrypto.so.3）。
@@ -173,7 +181,6 @@ RUN dnf install -y --setopt=install_weak_deps=False \
       libstdc++ \
       libgcc \
       alsa-lib \
-      ffmpeg \
     && dnf clean all \
     && rm -rf /var/cache/dnf
 
@@ -195,8 +202,22 @@ RUN set -eu; \
     cp -fP "$SSLDIR"/libcrypto.so* "$LIBDIR"/; \
     ln -sf /opt/app/openssl-3.6.1/bin/openssl /usr/bin/openssl; \
     ldconfig; \
-    cmp "$LIBDIR"/libssl.so.3 "$SSLDIR"/libssl.so.3; \
-    cmp "$LIBDIR"/libcrypto.so.3 "$SSLDIR"/libcrypto.so.3; \
+    # 断言拷贝确实生效 —— 不允许静默回退到发行版的 libssl。
+    #
+    # 这里用 sha256sum 而不是 cmp：cmp 由 diffutils 包提供，而 diffutils
+    # 在 Debian/Ubuntu 是 Priority: required 的基础包，在 openEuler 的
+    # RPM 基础镜像里却**不存在**（首次构建时因此报 "cmp: command not
+    # found"）。sha256sum 属于 coreutils，而 coreutils 是 dnf 自身的硬依赖，
+    # 必然存在 —— 顺带把「逐字节比较」升级成了哈希比较。
+    for so in libssl.so.3 libcrypto.so.3; do \
+      A=$(sha256sum "$LIBDIR/$so" | cut -d" " -f1); \
+      B=$(sha256sum "$SSLDIR/$so" | cut -d" " -f1); \
+      if [ "$A" != "$B" ]; then \
+        echo "ERROR: $so copy mismatch: $A != $B"; \
+        exit 1; \
+      fi; \
+      echo "$so sha256 OK: $A"; \
+    done; \
     /usr/bin/openssl version | grep -q "OpenSSL 3.6.1"; \
     # openEuler 的 CA bundle 在 /etc/pki/tls/certs（RHEL 布局），
     # /etc/ssl/certs 不一定存在 —— 两条路径都兜住，

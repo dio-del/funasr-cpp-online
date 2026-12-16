@@ -822,12 +822,16 @@ jobs:
             'ldd --version | head -1; ls /usr/lib64/libstdc++.so.6'
 
           echo "==> Shared library resolution (must have no 'not found'):"
+          # 这条断言会拦住「运行镜像缺运行时库」类问题 —— 例如二进制开了
+          # ENABLE_FFMPEG 却没在 Dockerfile 里装 ffmpeg、或漏装某个 .so。
+          # 发现任何 "not found" 直接让 job 失败，而不是只打印。
           docker run --rm --platform linux/arm64 --entrypoint /bin/sh "$IMAGE" -c '
+            rc=0
             for f in /workspace/funasr-wss-server-2pass /opt/funasr-build/*.so* /opt/onnxruntime/lib/*.so*; do
               [ -e "$f" ] || continue
               miss=$(ldd "$f" 2>/dev/null | grep "not found" || true)
-              if [ -n "$miss" ]; then echo "$miss  <-- $f"; fi
+              if [ -n "$miss" ]; then echo "$miss  <-- $f"; rc=1; fi
             done
-            exit 0'
+            exit $rc'
 
           echo "==> Toolchain check passed"

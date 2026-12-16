@@ -242,5 +242,6 @@ echo "c5742df6c1230bc326fd22f0f358654adc4fb4ca6dbce23d8ed044fd1d47b65e  openEule
 ## 与 Ubuntu 版的差异说明
 - **二进制必须在 openEuler 内编译**：Ubuntu 24.04 编出的二进制需要 `GLIBC_2.34` + `GLIBCXX_3.4.32`，在 openEuler（glibc 2.38 / libstdc++ 12.3.1）上会启动失败。CI 的 `build-image-openeuler` job 已在 openEuler 容器内完成编译，并有 ABI 上限断言守着。
 - **OpenSSL 3.6.1 仍由源码编译**：openEuler 自带 OpenSSL 3.0.12（SONAME 同为 `libssl.so.3`），与镜像里的 3.6.1 可覆盖，策略与 Ubuntu 版一致。
-- **运行镜像不含任何编译工具链/开发包**：实测运行时依赖闭包 28 个包，零 `gcc` / `make` / `*-devel`。CI 的 `test-image-openeuler` job 有断言守着。
+- **运行镜像不含任何编译工具链/开发包**：实测运行时依赖闭包 69 个包，零 `gcc` / `make` / `*-devel`。CI 的 `test-image-openeuler` job 有断言守着，并会扫描所有 `.so` 的 `ldd` 结果，出现 `not found` 即失败。
+- **不安装 ffmpeg / openblas**：二者都未被二进制链接（`ENABLE_FFMPEG` 默认 OFF），而 openEuler 的 `ffmpeg-libs` 会拖进 357 个包含图形栈的包、`openblas` 会拖进 `openblas-devel`。
 - 龙芯（LoongArch64）暂不支持，原因见 [CLAUDE.md](CLAUDE.md)。

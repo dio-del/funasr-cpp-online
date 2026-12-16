@@ -173,16 +173,31 @@ check_le "$MAXX" "3.4.30" "GLIBCXX_"
 | 包管理 | apt | dnf（rpm） |
 | 源 | ports.ubuntu.com / mirrors.aliyun.com/ubuntu | mirrors.aliyun.com/openeuler 的 `OS` + `everything` + `update` 三个仓库 |
 | 编译工具链 | `build-essential` | `gcc` `gcc-c++` `make` |
-| 运行时包 | `libstdc++6` `libgcc-s1` `libopenblas0` `libasound2t64` | `libstdc++` `libgcc` `alsa-lib` `ffmpeg` |
+| 运行时包 | `libstdc++6` `libgcc-s1` `libopenblas0` `libasound2t64` | `libstdc++` `libgcc` `alsa-lib` `ca-certificates` |
 | 系统库目录 | `/usr/lib/x86_64-linux-gnu` | `/usr/lib64` |
 | 工具链断言 | `dpkg -l` | `rpm -qa` |
-| ffmpeg | 从仓库拷贝预编译 .so 到 `/opt/ffmpeg` | 用发行版原生包（保证 ABI 对齐） |
+| ffmpeg | 从仓库拷贝预编译 .so 到 `/opt/ffmpeg` | 不安装（`ENABLE_FFMPEG` 默认 OFF，未被链接） |
 
-### 两个容易踩的坑
+openEuler 版的运行时依赖闭包实测 **69 个包**，零 `gcc` / `make` / `*-devel`。
+
+### 三个容易踩的坑
 
 **1. `openssl-devel` 必须显式安装。** `src/websocket/CMakeLists.txt` 里有 `find_package(OpenSSL REQUIRED)`。Ubuntu 那条流水线没装 `libssl-dev` 也能过，是因为 GitHub 的 `ubuntu-24.04` runner 预装了它 —— openEuler 基础镜像没有这个前提，缺了会直接 configure 失败。openEuler 的 openssl 是 3.0.12，SONAME 仍是 `libssl.so.3`，与镜像里 builder 编出的 3.6.1 同 SONAME，可直接覆盖（和 Ubuntu 版「链 3.0.x、跑 3.6.1」的策略一致）。
 
-**2. 不要装 `openblas`。** openEuler 的 `openblas` 包会**反向依赖 `openblas-devel`**（SONAME 符号链接放在 devel 里），还会拖进 `pkgconf` / `libgfortran` / `libgomp` / `*-srpm-macros`，直接破坏「运行镜像不含开发包」这一目标。而项目根本不需要 BLAS —— `onnxruntime` 的 DT_NEEDED 里没有 `libopenblas`（BLAS/GOMP/gfortran 符号数为 0），本项目 `EXTRA_LIBS = pthread yaml-cpp csrc kaldi-decoder fst glog gflags` 同样不含 BLAS。实测依赖闭包：装 openblas = 48 包（命中 `openblas-devel`），不装 = **28 包、零编译器/开发包**。
+**2. 不要用 `cmp`。** `cmp` 由 `diffutils` 包提供，而 `diffutils` 在 Debian/Ubuntu 是 `Priority: required` 的基础包，在 openEuler 的 RPM 基础镜像里却**不存在** —— 首次构建就因此报 `cmp: command not found`。改用 `sha256sum`（属于 `coreutils`，而 `coreutils` 是 `dnf` 自身的硬依赖，必然存在），顺带把逐字节比较升级成哈希比较。
+
+> 排查这类问题的通用手法：把 openEuler 仓库的 `repodata/primary.sqlite.bz2` 下载下来，用 sqlite3 读 `packages` / `requires` / `provides` / `files` 四张表，自行计算依赖闭包并反查每个命令由哪个包提供。
+>
+> **两个坑**：(a) `pkgKey` 是各仓库独立的 rowid，合并多仓库时必须用 `(repo, key)` 复合键，否则依赖图错乱；(b) `provides` 里的库名形如 `libX11.so.6()(64bit)`，去掉 `(64bit)` 后要**同时**以简化名建索引，否则所有 `.so` 依赖都会漏算。
+
+**3. 不要装 `ffmpeg`，也不要装 `openblas`。**
+
+- `ffmpeg` 根本没被链接 —— `src/onnxruntime/CMakeLists.txt` 里是 `option(ENABLE_FFMPEG "..." OFF)`，默认关闭且无任何流程传 `-DENABLE_FFMPEG=ON`。Ubuntu 镜像同样不带 ffmpeg 运行时库。更严重的是 openEuler 的 `ffmpeg-libs` 硬依赖 `libX11`/`libcairo`/`libvpx`/`libx264`/`gtk3`/`qt5`/`python3`/`mesa`/`ghostscript`…，实测闭包会膨胀到 **357 个包**，且混进 `shadow-subid-devel`，直接触发 CI 的「运行镜像不得含 `-devel`」断言。
+- `openblas` 在 openEuler 会**反向依赖 `openblas-devel`**（SONAME 符号链接放在 devel 里），并拖进 `pkgconf` / `libgfortran` / `libgomp` / `*-srpm-macros`。而项目根本不需要 BLAS —— `onnxruntime` 的 DT_NEEDED 里没有 `libopenblas`（BLAS/GOMP/gfortran 符号数为 0），本项目 `EXTRA_LIBS = pthread yaml-cpp csrc kaldi-decoder fst glog gflags` 同样不含 BLAS。
+
+### CI 里的额外关卡
+
+`test-image-openeuler` 除了「无编译器/无 `-devel` 包」和「OpenSSL 为 3.6.1」两条断言，还会用 `ldd` 扫描镜像里所有 `.so`，**发现任何 `not found` 直接让 job 失败**。这条能拦住「二进制开了 `ENABLE_FFMPEG` 却没装 ffmpeg」这类缺库问题。
 
 ### 离线交付
 
