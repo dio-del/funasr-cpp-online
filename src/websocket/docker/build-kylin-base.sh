@@ -17,15 +17,6 @@
 #   V10 SP3** rootfs —— 里面装的都是麒麟官方源里的包。
 #
 # ============================================================================
-# 为什么全程用 tar 流管道，而不是「bind mount 到 host 再 import」？
-#
-#   dnf --installroot 以 root 身份写入，而 host 上是普通用户 —— 写入的文件
-#   在 host 上属于 root，普通用户**无权删除**（首次 CI 构建就因此报了一堆
-#   "rm: cannot remove '/tmp/tmp.XXXX/usr/sbin/...': Permission denied"）。
-#   改成：rootfs 全程留在容器内，容器结束时 tar 成流直接管道给 docker import，
-#   host 磁盘上一个字节都不落地，既没有权限问题，也没有残留目录。
-# ============================================================================
-#
 # 用法：
 #   ARCH=aarch64 ./build-kylin-base.sh
 #   ARCH=x86_64  IMAGE=my-kylin:10-sp3 ./build-kylin-base.sh
@@ -71,63 +62,94 @@ trap 'rm -f "$TARTMP"' EXIT
 #     装的仍然是麒麟自己的 glibc 2.28。
 #   * --releasever 统一指定，麒麟源目录里没有 releasever 这一层，
 #     不指定会导致 dnf 报 "Releasever for repo ... is not equal"。
-#   * gpgcheck=0 —— 麒麟源未在仓库目录内提供 GPG key。若贵方要求包完整性
-#     校验，请导入麒麟官方 GPG key 后改回 gpgcheck=1。
+#   * gpgcheck=0 —— 构建期不校验包签名。原因见下方「GPG 校验」说明。
 #   * kylin-release 必须装 —— /etc/os-release、/etc/kylin-release、
 #     /etc/system-release 都由它提供，缺了就没有发行版标识。
 # ---------------------------------------------------------------------------
 echo "==> 在引导容器里安装麒麟包并打包 rootfs"
 
 # 注意：tar 流的二进制内容会经过 stdout，所以容器内必须把 stdout 留给 tar，
-# 所有 dnf 日志改走 stderr（exec 1>&2），否则 tar 数据会被日志污染，
+# 所有 dnf 日志与 echo 逐条重定向到 stderr（>&2），否则 tar 数据会被日志污染，
 # 导致 docker import 失败。
+#
+# 注意：**不要**用 "exec 1>&2" —— 那会把 stdout 整体指向 stderr，tar 也会
+# 跟着写进 stderr，管道给 docker import 的就成了垃圾（实测踩过）。
 docker run --rm \
   "$BOOTSTRAP" \
   bash -euxo pipefail -c '
     REPO_ROOT="$1"; ARCH="$2"; RELEASEVER="$3"
-    # 注意：stdout（fd 1）必须**只**留给最后的 tar 流。
-    # 所以这里不能用 "exec 1>&2"（那会把 stdout 也指向 stderr，
-    # tar 也会跟着写进 stderr，管道给 docker import 的就是垃圾）。
+    # stdout（fd 1）必须**只**留给最后的 tar 流。
     # 正确做法：所有日志逐条用 >&2 重定向。
 
     mkdir -p /out
-    cat > /etc/yum.repos.d/kylin.repo <<EOF
+
+    # ---------------------------------------------------------------------
+    # repo 配置必须写进 **installroot**（/out/etc/yum.repos.d），不是宿主。
+    #
+    # 原因：dnf 带 --installroot 时，会优先从 installroot 的
+    # /etc/yum.repos.d/ 读 repo 配置；只有该目录不存在时才回退到宿主路径。
+    # 而 kylin-repos 包正好会往 installroot 里装一个官方 repo 文件
+    # /etc/yum.repos.d/kylin_aarch64.repo（repo id = ks10-adv-os /
+    # ks10-adv-updates）。一旦它出现，dnf 就再也看不到我们定义的
+    # kylin-base 了 —— 报错就是 "Error: Unknown repo: '\''kylin-base'\''"。
+    #
+    # 做法：把 repo 文件写在 installroot 里，并清空宿主的 repo 目录。
+    # 这样无论 dnf 读哪个目录都只存在一份 kylin-base 定义，不会出现
+    # "Repository already defined" 的冲突。
+    # ---------------------------------------------------------------------
+    mkdir -p /etc/yum.repos.d
+    rm -f /etc/yum.repos.d/*.repo
+    mkdir -p /out/etc/yum.repos.d
+    rm -f /out/etc/yum.repos.d/*.repo
+    cat > /out/etc/yum.repos.d/kylin.repo <<EOF
 [kylin-base]
 name=Kylin V10 SP3 - base ($ARCH)
 baseurl=${REPO_ROOT}/base/${ARCH}/
 enabled=1
 gpgcheck=0
-skip_if_unavailable=0
 
 [kylin-updates]
 name=Kylin V10 SP3 - updates ($ARCH)
 baseurl=${REPO_ROOT}/updates/${ARCH}/
 enabled=1
 gpgcheck=0
-skip_if_unavailable=0
 EOF
+    cat /out/etc/yum.repos.d/kylin.repo >&2
+
+    # ---------------------------------------------------------------------
+    # GPG 校验说明
+    #
+    # 麒麟官方 repo 文件里是 gpgcheck=1 + gpgkey=file:///etc/pki/rpm-gpg/
+    # RPM-GPG-KEY-kylin，那个 key 由 **kylin-gpg-keys** 包提供。
+    # 但构建期的第一笔事务里这个 key 还不存在于 installroot，签名校验会
+    # 直接失败（无法自举）。所以构建期统一用 gpgcheck=0，
+    # 同时把 kylin-gpg-keys 装进镜像 —— 成品镜像里就带官方公钥，
+    # 运行时（以及任何离线环境）做 dnf 安装时可以正常开启签名校验。
+    # ---------------------------------------------------------------------
+    # 注意：必须用**数组**而不是字符串变量来拼 dnf 选项。
+    # 若写成字符串 "--disablerepo=*" 再用 $dnf_opts 展开，未加引号的 * 会被
+    # pathname expansion 替换成当前目录的文件名，选项就废了。
+    dnf_opts=(
+      --installroot=/out
+      "--releasever=${RELEASEVER}"
+      "--disablerepo=*"
+      --enablerepo=kylin-base
+      --enablerepo=kylin-updates
+      --setopt=install_weak_deps=False
+      --setopt=tsflags=nodocs
+    )
+
+    # 可见性检查：打印 dnf 实际看到的 repo 列表，失败时便于定位
+    echo "==> dnf 可见的 repo 列表：" >&2
+    dnf --installroot=/out "--releasever=${RELEASEVER}" repolist >&2 || true
 
     # 分两次安装：
-    #   第一批：dnf + bash + coreutils —— 让 rootfs 里先有可用的 shell 和
-    #           包管理器，后续事务的 %post 脚本才能正常执行。
+    #   第一批：dnf + bash + coreutils + 官方 GPG key —— 让 rootfs 里先有
+    #           可用的 shell 和包管理器，后续事务的 %post 脚本才能正常执行。
     #   第二批：其余全部依赖。
-    dnf --installroot=/out \
-        --releasever="${RELEASEVER}" \
-        --disablerepo="*" \
-        --enablerepo=kylin-base \
-        --enablerepo=kylin-updates \
-        --setopt=install_weak_deps=False \
-        --setopt=tsflags=nodocs \
-        install -y dnf bash coreutils >&2
+    dnf "${dnf_opts[@]}" install -y dnf bash coreutils kylin-gpg-keys >&2
 
-    dnf --installroot=/out \
-        --releasever="${RELEASEVER}" \
-        --disablerepo="*" \
-        --enablerepo=kylin-base \
-        --enablerepo=kylin-updates \
-        --setopt=install_weak_deps=False \
-        --setopt=tsflags=nodocs \
-        install -y \
+    dnf "${dnf_opts[@]}" install -y \
           kylin-release \
           bash \
           coreutils \
@@ -159,6 +181,8 @@ EOF
     # dnf --installroot 会把宿主 /etc/resolv.conf 之类的痕迹留在 rootfs 里，
     # 这里清干净，让导出的 rootfs 只含麒麟自己的内容。
     rm -f /out/etc/resolv.conf /out/etc/host.conf
+    # 清掉 dnf 的元数据缓存（可达数百 MB），否则会白白撑大镜像
+    rm -rf /out/var/cache/dnf
     rm -rf /out/var/log/* /out/tmp/* /out/var/tmp/* || true
 
     # --- 校验 rootfs 确实是麒麟，而不是 openEuler ---
@@ -174,7 +198,7 @@ EOF
     fi
 
     echo "==> rootfs 中的关键包：" >&2
-    rpm --root=/out -qa | sort | grep -E "^(glibc|gcc|libstdc|openssl-libs|kylin-release|bash|coreutils|rpm|dnf)-" >&2 || true
+    rpm --root=/out -qa | sort | grep -E "^(glibc|gcc|libstdc|openssl-libs|kylin-release|kylin-gpg-keys|kylin-repos|bash|coreutils|rpm|dnf)-" >&2 || true
 
     # --- 把 rootfs 打成 tar 流输出 ---
     echo "==> 输出 rootfs tar 流" >&2
@@ -209,11 +233,14 @@ docker run --rm "$IMAGE" /bin/sh -c '
   echo "--- /etc/os-release ---"
   cat /etc/os-release
   echo "--- 关键包 ---"
-  rpm -q glibc libstdc++ openssl-libs kylin-release
+  rpm -q glibc libstdc++ openssl-libs kylin-release kylin-gpg-keys
   echo "--- glibc 版本 ---"
   ldd --version | head -1
   echo "--- /bin/bash 可用性 ---"
   /bin/bash -c "echo bash ok"
+  echo "--- 官方 repo 文件与 GPG key ---"
+  ls -1 /etc/yum.repos.d/ 2>/dev/null || true
+  ls -1 /etc/pki/rpm-gpg/ 2>/dev/null || true
 '
 
 echo

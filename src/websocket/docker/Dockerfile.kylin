@@ -66,8 +66,12 @@ ENV TZ=Asia/Shanghai \
 # base/ 与 updates/ 两个仓库对应麒麟的 base 与增量更新通道。
 # 这里直接展开架构（不依赖 dnf 的 $basearch 变量），让 repo 文件内容完全确定。
 #
-# NOTE: gpgcheck=0 —— 麒麟源未在仓库目录内提供 GPG key 文件。
-#   若交付要求包完整性校验，请导入麒麟官方 GPG key 后改回 gpgcheck=1。
+# NOTE: 优先使用**麒麟官方 repo 文件**（由基础镜像里的 kylin-repos 包提供，
+#   aarch64 上叫 kylin_aarch64.repo），它是 gpgcheck=1 + gpgkey=file:///etc/
+#   pki/rpm-gpg/RPM-GPG-KEY-kylin；对应的官方公钥已随 kylin-gpg-keys 包装进
+#   镜像，所以签名校验可以正常自举 —— 交付物本身带完整性校验。
+#   只有在官方 repo 文件缺失、或官方元数据拉取失败时，才回退到自建源
+#   （gpgcheck=0）。base/ 与 updates/ 两个仓库对应麒麟的 base 与增量更新通道。
 RUN set -eu; \
     case "$(uname -m)" in \
       aarch64) KYARCH=aarch64 ;; \
@@ -76,27 +80,42 @@ RUN set -eu; \
     esac; \
     echo "Kylin repo arch: ${KYARCH}"; \
     mkdir -p /etc/yum.repos.d; \
-    rm -f /etc/yum.repos.d/*.repo; \
-    { \
-      echo "[kylin-base]"; \
-      echo "name=Kylin V10 SP3 - base"; \
-      echo "baseurl=${KY_REPO_ROOT}/base/${KYARCH}/"; \
-      echo "enabled=1"; \
-      echo "gpgcheck=0"; \
-      echo "priority=5"; \
-      echo "skip_if_unavailable=1"; \
-      echo; \
-      echo "[kylin-updates]"; \
-      echo "name=Kylin V10 SP3 - updates"; \
-      echo "baseurl=${KY_REPO_ROOT}/updates/${KYARCH}/"; \
-      echo "enabled=1"; \
-      echo "gpgcheck=0"; \
-      echo "priority=5"; \
-      echo "skip_if_unavailable=1"; \
-    } > /etc/yum.repos.d/kylin.repo; \
-    cat /etc/yum.repos.d/kylin.repo; \
-    dnf clean all; \
-    dnf makcache
+    write_fallback() { \
+      rm -f /etc/yum.repos.d/*.repo; \
+      { \
+        echo "[kylin-base]"; \
+        echo "name=Kylin V10 SP3 - base"; \
+        echo "baseurl=${KY_REPO_ROOT}/base/${KYARCH}/"; \
+        echo "enabled=1"; \
+        echo "gpgcheck=0"; \
+        echo "priority=5"; \
+        echo "skip_if_unavailable=1"; \
+        echo; \
+        echo "[kylin-updates]"; \
+        echo "name=Kylin V10 SP3 - updates"; \
+        echo "baseurl=${KY_REPO_ROOT}/updates/${KYARCH}/"; \
+        echo "enabled=1"; \
+        echo "gpgcheck=0"; \
+        echo "priority=5"; \
+        echo "skip_if_unavailable=1"; \
+      } > /etc/yum.repos.d/kylin.repo; \
+    }; \
+    if ls /etc/yum.repos.d/kylin_*.repo >/dev/null 2>&1; then \
+      echo "==> 使用麒麟官方源（gpgcheck=1，官方公钥已内置）"; \
+      cat /etc/yum.repos.d/kylin_*.repo; \
+      if ! { dnf clean all && dnf makcache; }; then \
+        echo "==> 官方源元数据拉取失败，回退到自建源（gpgcheck=0）"; \
+        write_fallback; \
+        dnf clean all; \
+        dnf makcache; \
+      fi; \
+    else \
+      echo "==> 镜像内无麒麟官方 repo 文件，使用自建源（gpgcheck=0）"; \
+      write_fallback; \
+      cat /etc/yum.repos.d/kylin.repo; \
+      dnf clean all; \
+      dnf makcache; \
+    fi
 
 # ============================================================
 # runtime -- 最终发布镜像，不含编译工具链

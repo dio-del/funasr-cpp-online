@@ -300,7 +300,7 @@ ARCH=aarch64 ./src/websocket/docker/build-kylin-base.sh
 
 若贵方已有可用的麒麟基础镜像，`Dockerfile.kylin` 支持 `--build-arg BASE_IMAGE=<你们的镜像>` 覆盖，无需改文件。
 
-#### build-kylin-base.sh 里踩过的三个坑
+#### build-kylin-base.sh 里踩过的坑
 
 **1. rootfs 不要落在 host 上。** 最初把 `$WORKDIR` bind mount 进容器，`dnf --installroot` 以 root 身份写入后，host 上的普通用户**无权删除**（CI 报了一屏 `rm: cannot remove '/tmp/tmp.XXXX/usr/sbin/...': Permission denied`）。现在改成 rootfs 全程留在容器内，容器结束时 `tar` 成流写到 host 的临时文件（该文件属 host 用户，可正常删除），再 `docker import`。
 
@@ -308,7 +308,39 @@ ARCH=aarch64 ./src/websocket/docker/build-kylin-base.sh
 
 **3. 必须装 `kylin-release`。** `/etc/os-release`、`/etc/kylin-release`、`/etc/system-release` 都由它提供，缺了就没有发行版标识，脚本里的「校验 rootfs 确实是麒麟」会直接失败。
 
+**4. `dnf --installroot` 读的是 installroot 的 repo 配置，不是宿主的。**
+这一条直接导致 CI 报 `Error: Unknown repo: 'kylin-base'`（第一笔 dnf 事务成功、第二笔失败）。
+原因链：
+
+- `dnf` 带 `--installroot=DIR` 时，**优先从 `DIR/etc/yum.repos.d/` 读 repo 定义**，只有该目录不存在时才回退到宿主路径。
+- `kylin-repos` 包会往 installroot 里装一个**官方** repo 文件 `kylin_aarch64.repo`（repo id 是 `ks10-adv-os` / `ks10-adv-updates` / `ks10-adv-addons`，**不是** `kylin-base`）。
+- 于是第一笔事务时 `/out/etc/yum.repos.d` 还不存在 → dnf 回退读宿主目录 → 找得到我们写的 `kylin.repo` → 成功；
+  第一笔事务装上 `kylin-repos` 之后该目录出现了 → 第二笔事务改读 installroot 目录 → 只看得到官方文件 → `Unknown repo: 'kylin-base'`。
+
+**修法**：repo 文件**写进 installroot**（`/out/etc/yum.repos.d/kylin.repo`），并且在容器里 `rm -f /etc/yum.repos.d/*.repo` 清空宿主目录。这样无论 dnf 读哪个目录，`kylin-base` 都只存在一份定义，不会出现 id 冲突。
+
+**5. dnf 选项必须用数组拼，不能用字符串变量。** 写成 `dnf_opts="--disablerepo=* ..."` 再 `$dnf_opts` 展开时，未加引号的 `*` 会被 **pathname expansion** 替换成当前目录的文件名，选项直接失效。用 bash 数组 `dnf_opts=("--disablerepo=*" ...)` + `"${dnf_opts[@]}"` 才安全。
+
 另外脚本会先 `tar -tf` 校验 tar 流完整性，再 `docker import` —— 容器内安装失败时 tar 是不完整的，必须在这里就挡住，否则会导出一个半截镜像而真正的错误被掩盖。
+
+#### 成品镜像的源配置与签名校验（合规点）
+
+麒麟官方的 repo 文件（由 `kylin-repos` 包提供）本身就是完整的：
+
+```
+[ks10-adv-os]      enabled=1  gpgcheck=1  gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-kylin
+[ks10-adv-updates] enabled=1  gpgcheck=1  gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-kylin
+[ks10-adv-addons]  enabled=0  gpgcheck=1  gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-kylin
+```
+
+它引用的公钥由 **`kylin-gpg-keys`** 包提供（`/etc/pki/rpm-gpg/RPM-GPG-KEY-kylin`）。
+只要把这个包装进镜像，**运行期就能开启 GPG 签名校验**，满足信创的供应链完整性要求。
+
+因此分工是：
+
+- **构建期**用自建的 `kylin.repo`（`gpgcheck=0`）—— 因为第一笔事务时公钥还没装进 installroot，签名校验无法自举。
+- **成品镜像**里只保留官方 `kylin_aarch64.repo` + 官方公钥（脚本末尾会删掉自建的 `kylin.repo`，并断言官方 repo 文件与公钥存在）。
+- `Dockerfile.kylin` 与 CI 的编译步骤都**优先用官方源**（gpgcheck=1），官方文件缺失或元数据拉取失败时才回退到自建源。
 
 ### 麒麟版不用自编 OpenSSL 的原因
 
