@@ -233,6 +233,14 @@ CI 会同时产出 `funasr-wss-openeuler-arm64.tar.gz` 作为 artifact，导入�
 gunzip -c funasr-wss-openeuler-arm64.tar.gz | docker load
 ```
 
+> **交付不依赖 GHCR**：镜像构建、离线 tar 导出、冒烟测试三步都不需要 registry，
+> 只有「推送到 GHCR」这一步需要，且它是 best-effort（推送失败不影响上面的产出）。
+> 国产化镜像的冒烟测试直接跑这份离线 tar 包 —— 测的就是最终交付给客户的那份产物。
+>
+> 若推送到 GHCR 持续失败（`denied: installation not allowed to Write organization package`），
+> 需在组织 **Settings → Packages** 里把 package 关联到本仓库，或改用 PAT。
+> CI 里国产化 build job 已声明 `permissions: packages: write`，一般无需额外配置。
+
 若客户环境无法访问 Docker Hub，基础镜像可改用官方 rootfs 包（40.7 MB）：
 ```bash
 wget https://mirrors.aliyun.com/openeuler/openEuler-24.03-LTS/docker_img/aarch64/openEuler-docker.aarch64.tar.xz

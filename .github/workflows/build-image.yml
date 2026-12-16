@@ -549,6 +549,12 @@ jobs:
   build-image-openeuler:
     name: Build image (openEuler arm64)
     runs-on: ubuntu-24.04-arm
+    # 必须显式声明 packages: write —— 否则 GITHUB_TOKEN 无权推送 GHCR，
+    # 会报 "denied: installation not allowed to Write organization package"。
+    # （Ubuntu 的 build-image job 一直有这段，之前新增 job 时漏了。）
+    permissions:
+      contents: read
+      packages: write
     env:
       OE_IMAGE: openeuler/openeuler:24.03-lts
       OE_VERSION: 24.03-LTS
@@ -704,9 +710,6 @@ jobs:
           fi
           ls -la docker-build-context-openeuler
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
       - name: Log in to GHCR
         if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
@@ -715,38 +718,59 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push image
-        uses: docker/build-push-action@v6
-        with:
-          context: docker-build-context-openeuler
-          file: docker-build-context-openeuler/Dockerfile.openeuler
-          target: runtime
-          # 只打 arm64 的 tag，不使用 manifest list
-          tags: |
-            ghcr.io/${{ github.repository_owner }}/funasr-wss:openeuler-arm64-latest
-            ghcr.io/${{ github.repository_owner }}/funasr-wss:${{ github.sha }}-openeuler-arm64
-          push: ${{ github.event_name != 'pull_request' }}
-
-      - name: Export image tarball (offline delivery)
-        # 信创交付常见形态：离线导入客户内网。产物同时作为 artifact 上传，
-        # 避免依赖客户能访问 GHCR。
-        if: github.event_name != 'pull_request'
+      - name: Build image
+        # 这里用原生 docker build 而不是 docker/build-push-action：
+        #   * 国产化镜像只做 arm64，不需要 buildx 的多平台能力；
+        #   * buildx 的 docker-container driver 对 `--load`（type=docker）的
+        #     支持在各版本间并不一致，改用原生 docker build 可以稳定地
+        #     把镜像放进 runner 本地的 docker store，后续 save/tag/push
+        #     都基于它；
+        #   * 与 build-image-kylin job 保持一致的写法。
+        # 构建与推送分开：推送单独一步做，推送失败不影响镜像与离线 tar 包产出。
         run: |
           set -euo pipefail
-          docker pull --platform linux/arm64 \
+          docker build \
+            -f docker-build-context-openeuler/Dockerfile.openeuler \
+            --target runtime \
+            -t funasr-wss-openeuler-arm64:ci \
+            docker-build-context-openeuler
+
+      - name: Tag image for GHCR
+        # build 阶段只打了本地 tag，这里补上 GHCR 的正式 tag。
+        run: |
+          set -euo pipefail
+          docker tag funasr-wss-openeuler-arm64:ci \
             ghcr.io/${{ github.repository_owner }}/funasr-wss:openeuler-arm64-latest
+          docker tag funasr-wss-openeuler-arm64:ci \
+            ghcr.io/${{ github.repository_owner }}/funasr-wss:${{ github.sha }}-openeuler-arm64
+          docker images | grep funasr-wss
+
+      - name: Export image tarball (offline delivery)
+        # 信创交付的**核心产物**：离线 tar 包，导入客户内网直接用。
+        # 无条件执行 —— 不能因为 GHCR 推送失败就拿不到交付物。
+        run: |
+          set -euo pipefail
           docker save \
             ghcr.io/${{ github.repository_owner }}/funasr-wss:openeuler-arm64-latest \
             | gzip > funasr-wss-openeuler-arm64.tar.gz
           ls -lh funasr-wss-openeuler-arm64.tar.gz
 
       - name: Upload image tarball
-        if: always() && github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: funasr-wss-openeuler-arm64-image
           path: funasr-wss-openeuler-arm64.tar.gz
-          if-no-files-found: warn
+          if-no-files-found: error
+
+      - name: Push image to GHCR
+        # 推送失败不阻断 job —— 镜像与离线 tar 包此时已经产出，交付不受影响。
+        # 失败通常意味着仓库/组织的 package 权限没配好（见 CLAUDE.md）。
+        if: github.event_name != 'pull_request'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          docker push ghcr.io/${{ github.repository_owner }}/funasr-wss:openeuler-arm64-latest
+          docker push ghcr.io/${{ github.repository_owner }}/funasr-wss:${{ github.sha }}-openeuler-arm64
 
   # ==========================================================
   # Job 6: 国产化镜像冒烟测试（rpm 版工具链断言）
@@ -755,24 +779,31 @@ jobs:
     name: Smoke test image (openEuler arm64)
     needs: build-image-openeuler
     runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: read
 
     steps:
-      - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+      - name: Download image tarball
+        # 刻意**不**从 GHCR 拉镜像，而是下载上一个 job 产出的离线 tar 包。
+        # 这样冒烟测试完全不依赖 registry —— 推送权限问题不会连累验证环节，
+        # 而且测的正是最终交付给客户的那份产物。
+        uses: actions/download-artifact@v4
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          name: funasr-wss-openeuler-arm64-image
+          path: .
 
-      - name: Pull and smoke-test the image
+      - name: Load image
+        run: |
+          set -euo pipefail
+          gunzip -c funasr-wss-openeuler-arm64.tar.gz | docker load
+          docker images | grep funasr-wss
+
+      - name: Smoke-test the image
         env:
           IMAGE: ghcr.io/${{ github.repository_owner }}/funasr-wss:openeuler-arm64-latest
         run: |
           set -euo pipefail
-          echo "==> Pulling $IMAGE"
-          docker pull --platform linux/arm64 "$IMAGE"
-
           echo "==> Running binary with --help"
           docker run --rm --platform linux/arm64 \
             --entrypoint /workspace/funasr-wss-server-2pass \
@@ -849,6 +880,11 @@ jobs:
   build-image-kylin:
     name: Build image (Kylin V10 SP3 arm64)
     runs-on: ubuntu-24.04-arm
+    # 必须显式声明 packages: write —— 否则 GITHUB_TOKEN 无权推送 GHCR，
+    # 会报 "denied: installation not allowed to Write organization package"。
+    permissions:
+      contents: read
+      packages: write
     env:
       KY_ARCH: aarch64
       KY_BASE_IMAGE: funasr-kylin-base:10-sp3
@@ -1004,6 +1040,7 @@ jobs:
         # 基础镜像 funasr-kylin-base:10-sp3 是本地刚构建出来的，
         # buildx 的独立 builder 看不到本地镜像存储；docker driver 能直接用。
         # 只做 arm64，不需要 manifest list。
+        # 构建与推送分开：推送单独一步做，推送失败不影响镜像与离线 tar 包产出。
         run: |
           set -euo pipefail
           docker build \
@@ -1014,28 +1051,30 @@ jobs:
             -t "ghcr.io/${{ github.repository_owner }}/funasr-wss:${{ github.sha }}-kylin-arm64" \
             docker-build-context-kylin
 
-      - name: Push image
-        if: github.event_name != 'pull_request'
-        run: |
-          set -euo pipefail
-          docker push "$KY_IMAGE"
-          docker push "ghcr.io/${{ github.repository_owner }}/funasr-wss:${{ github.sha }}-kylin-arm64"
-
       - name: Export image tarball (offline delivery)
-        # 信创交付常见形态：离线导入客户内网。
-        if: github.event_name != 'pull_request'
+        # 信创交付的**核心产物**：离线 tar 包，导入客户内网直接用。
+        # 无条件执行 —— 不能因为 GHCR 推送失败就拿不到交付物。
         run: |
           set -euo pipefail
           docker save "$KY_IMAGE" | gzip > funasr-wss-kylin-arm64.tar.gz
           ls -lh funasr-wss-kylin-arm64.tar.gz
 
       - name: Upload image tarball
-        if: always() && github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: funasr-wss-kylin-arm64-image
           path: funasr-wss-kylin-arm64.tar.gz
-          if-no-files-found: warn
+          if-no-files-found: error
+
+      - name: Push image to GHCR
+        # 推送失败不阻断 job —— 镜像与离线 tar 包此时已经产出，交付不受影响。
+        # 失败通常意味着仓库/组织的 package 权限没配好（见 CLAUDE.md）。
+        if: github.event_name != 'pull_request'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          docker push "$KY_IMAGE"
+          docker push "ghcr.io/${{ github.repository_owner }}/funasr-wss:${{ github.sha }}-kylin-arm64"
 
   # ==========================================================
   # Job 8: 麒麟镜像冒烟测试
@@ -1044,24 +1083,31 @@ jobs:
     name: Smoke test image (Kylin arm64)
     needs: build-image-kylin
     runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: read
     env:
       KY_IMAGE: ghcr.io/${{ github.repository_owner }}/funasr-wss:kylin-arm64-latest
 
     steps:
-      - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+      - name: Download image tarball
+        # 刻意**不**从 GHCR 拉镜像，而是下载上一个 job 产出的离线 tar 包。
+        # 这样冒烟测试完全不依赖 registry —— 推送权限问题不会连累验证环节，
+        # 而且测的正是最终交付给客户的那份产物。
+        uses: actions/download-artifact@v4
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          name: funasr-wss-kylin-arm64-image
+          path: .
 
-      - name: Pull and smoke-test the image
+      - name: Load image
         run: |
           set -euo pipefail
-          echo "==> Pulling $KY_IMAGE"
-          docker pull --platform linux/arm64 "$KY_IMAGE"
+          gunzip -c funasr-wss-kylin-arm64.tar.gz | docker load
+          docker images | grep funasr-wss
 
+      - name: Smoke-test the image
+        run: |
+          set -euo pipefail
           echo "==> Running binary with --help"
           docker run --rm --platform linux/arm64 \
             --entrypoint /workspace/funasr-wss-server-2pass \

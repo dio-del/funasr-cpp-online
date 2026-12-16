@@ -180,6 +180,48 @@ check_le "$MAXX" "3.4.30" "GLIBCXX_"
 
 openEuler 版的运行时依赖闭包实测 **69 个包**，零 `gcc` / `make` / `*-devel`。
 
+### CI 里推送 GHCR 的权限要求（踩过坑）
+
+国产化的 build job 必须显式声明：
+
+```yaml
+permissions:
+  contents: read
+  packages: write
+```
+
+**否则** `GITHUB_TOKEN` 无权推送 GHCR，报错是：
+
+```
+denied: installation not allowed to Write organization package
+```
+
+这不是构建问题，而是令牌权限问题。Ubuntu 的 `build-image` job 一直有这段声明，新增国产 job 时漏掉就会踩。
+
+### 交付不依赖 registry
+
+国产化的 build / test job 已经做到**完全不依赖 GHCR**：
+
+| 环节 | 做法 |
+|---|---|
+| 构建 | 原生 `docker build`（不用 buildx —— 国产化只做 arm64，且 buildx 的 `docker-container` driver 对 `--load` 的支持各版本不一致） |
+| 离线交付 | `docker save \| gzip` → 产物作为 **CI artifact** 上传，**无条件执行** |
+| 冒烟测试 | test job 下载 artifact → `docker load` → 基于本地镜像测试 |
+| 推送 GHCR | 独立步骤 + `continue-on-error: true`，**失败不阻断 job** |
+
+这样设计的理由：
+
+1. 信创交付的**核心产物就是离线 tar 包**，它不该被 registry 的可用性绑架。
+2. 推送失败不该连累构建与验证 —— 之前 `docker/build-push-action` 把 build 和 push 绑在一起，
+   一推失败整个 job 就红，后面的离线 tar 导出根本不会执行。
+3. 测的就是**最终交付给客户的那份产物**，而不是从 registry 重新拉的另一个副本。
+
+顺带的收益：PR 场景现在也会完整构建并验证国产化镜像（以前 `push: false` 等于跳过构建）。
+
+若推送持续失败，通常是仓库/组织的 package 权限没配好，可在组织
+**Settings → Packages → Package settings** 里把该 package 关联到本仓库，
+或改用 PAT（`packages: write` 权限）作为 `secrets` 传入。
+
 ### 三个容易踩的坑
 
 **1. `openssl-devel` 必须显式安装。** `src/websocket/CMakeLists.txt` 里有 `find_package(OpenSSL REQUIRED)`。Ubuntu 那条流水线没装 `libssl-dev` 也能过，是因为 GitHub 的 `ubuntu-24.04` runner 预装了它 —— openEuler 基础镜像没有这个前提，缺了会直接 configure 失败。openEuler 的 openssl 是 3.0.12，SONAME 仍是 `libssl.so.3`，与镜像里 builder 编出的 3.6.1 同 SONAME，可直接覆盖（和 Ubuntu 版「链 3.0.x、跑 3.6.1」的策略一致）。
