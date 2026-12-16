@@ -182,3 +182,65 @@ docker rm funasr-wss-arm64
 ```bash
 docker save funasr-arm64-20260923-djh:latest | gzip > funasr-arm64-20260923-djh.tar.gz
 ```
+
+---
+
+# 4、国产化镜像（openEuler 24.03-LTS / arm64）
+> 适合：信创国产化交付场景
+> 基座：openEuler 24.03-LTS（社区版、免费、RPM 系、glibc 2.38 / GCC 12.3.1）
+> 架构：aarch64（鲲鹏 / 飞腾）
+> 镜像由 GitHub Actions 在 CI 里构建并推送到 GHCR，同时产出离线 tar 包
+
+## 拉取镜像
+```bash
+docker pull ghcr.io/dio-del/funasr-wss:openeuler-arm64-latest --platform linux/arm64
+```
+
+## 改成本地固定 tag（防止 latest 漂移）
+```bash
+docker tag ghcr.io/dio-del/funasr-wss:openeuler-arm64-latest funasr-openeuler-arm64-20260716-djh:latest
+```
+
+## docker 启动流程（国产化 arm64 镜像）
+```bash
+docker run -d \
+    --platform linux/arm64 \
+    -p 10095:10095 \
+    --name funasr-wss-openeuler-arm64 \
+    -v /mnt/c/Users/xuptd/Desktop/CMB-WSL/funasr-cpp-online/models:/home/funasr/models \
+    funasr-openeuler-arm64-20260716-djh:latest \
+    /workspace/funasr-wss-server-2pass \
+    --download-model-dir /home/funasr/models \
+    --model-dir damo/speech_paraformer-large-vad-punc_asr_nat-zh-cn-16k-common-vocab8404-onnx \
+    --online-model-dir damo/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-online-onnx \
+    --vad-dir damo/speech_fsmn_vad_zh-cn-16k-common-onnx \
+    --punc-dir damo/punc_ct-transformer_zh-cn-common-vad_realtime-vocab272727-onnx \
+    --itn-dir thuduj12/fst_itn_zh \
+    --lm-dir damo/speech_ngram_lm_zh-cn-ai-wesp-fst \
+    --port 10095
+```
+
+## 查看日志 / 停止 / 删除
+```bash
+docker logs -f funasr-wss-openeuler-arm64
+docker stop funasr-wss-openeuler-arm64
+docker rm funasr-wss-openeuler-arm64
+```
+
+## 离线交付（客户内网无外网时）
+CI 会同时产出 `funasr-wss-openeuler-arm64.tar.gz` 作为 artifact，导入方式：
+```bash
+gunzip -c funasr-wss-openeuler-arm64.tar.gz | docker load
+```
+
+若客户环境无法访问 Docker Hub，基础镜像可改用官方 rootfs 包（40.7 MB）：
+```bash
+wget https://mirrors.aliyun.com/openeuler/openEuler-24.03-LTS/docker_img/aarch64/openEuler-docker.aarch64.tar.xz
+echo "c5742df6c1230bc326fd22f0f358654adc4fb4ca6dbce23d8ed044fd1d47b65e  openEuler-docker.aarch64.tar.xz" | sha256sum -c -
+```
+
+## 与 Ubuntu 版的差异说明
+- **二进制必须在 openEuler 内编译**：Ubuntu 24.04 编出的二进制需要 `GLIBC_2.34` + `GLIBCXX_3.4.32`，在 openEuler（glibc 2.38 / libstdc++ 12.3.1）上会启动失败。CI 的 `build-image-openeuler` job 已在 openEuler 容器内完成编译，并有 ABI 上限断言守着。
+- **OpenSSL 3.6.1 仍由源码编译**：openEuler 自带 OpenSSL 3.0.12（SONAME 同为 `libssl.so.3`），与镜像里的 3.6.1 可覆盖，策略与 Ubuntu 版一致。
+- **运行镜像不含任何编译工具链/开发包**：实测运行时依赖闭包 28 个包，零 `gcc` / `make` / `*-devel`。CI 的 `test-image-openeuler` job 有断言守着。
+- 龙芯（LoongArch64）暂不支持，原因见 [CLAUDE.md](CLAUDE.md)。

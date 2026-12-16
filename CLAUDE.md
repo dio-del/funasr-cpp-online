@@ -149,6 +149,56 @@ openssl-3.6.1.tar.gz
 3. `test-image` —— 冒烟测试：拉镜像，用 `--help` 跑一遍二进制，grep 检查 `funasr-wss-server-2pass` 和 `model-dir`；再断言**最终镜像里没有编译工具链**（`gcc` / `cpp` / `g++` / `make` / `binutils` 等，`gcc-N-base` 除外）且 `openssl version` 是 3.6.1。
 4. `test-image-e2e` —— 启动容器，等待 10095 端口，用 Python 客户端跑两个 wav，把转写结果作为 artifact 上传。**它不校验识别准确率** —— CER/WER 校验是后续待办。
 
+## 国产化镜像（openEuler / arm64）
+
+`src/websocket/docker/Dockerfile.openeuler` 是国产化版本，基于 `openeuler/openeuler:24.03-lts`（社区版、免费、RPM 系、glibc 2.38 / GCC 12.3.1），目标架构 **aarch64**（鲲鹏 / 飞腾）。
+
+**与 Ubuntu 版的根本差异 —— 编译基座必须等于运行基座。**
+
+Ubuntu 24.04（glibc 2.39 / GCC 13.3）编出的二进制需要 `GLIBC_2.34` + `GLIBCXX_3.4.32`；openEuler 24.03 是 glibc 2.38 / libstdc++ 12.3.1（最高 `GLIBCXX_3.4.30`）。直接 COPY 进去会在启动时报 `GLIBC_2.34 not found`。`-static-libstdc++` 只能解决 GLIBCXX，解决不了 GLIBC。
+
+所以 `build-image-openeuler` job **在 openEuler 容器内完成编译**（源码 bind mount 进容器，产物留在挂载目录），而不是在 runner 上编好再换皮。CI 里有一条 ABI 上限断言守着这个约束：
+
+```
+check_le "$MAXG" "2.38"  "GLIBC_"
+check_le "$MAXX" "3.4.30" "GLIBCXX_"
+```
+
+预编译的第三方库不受影响（实测 `onnxruntime-linux-aarch64-1.17.1` → `GLIBC_2.16` / `GLIBCXX_3.4.19`）。
+
+### 与 Ubuntu 版的逐项差异
+
+| 项 | Ubuntu 版 | openEuler 版 |
+|---|---|---|
+| 包管理 | apt | dnf（rpm） |
+| 源 | ports.ubuntu.com / mirrors.aliyun.com/ubuntu | mirrors.aliyun.com/openeuler 的 `OS` + `everything` + `update` 三个仓库 |
+| 编译工具链 | `build-essential` | `gcc` `gcc-c++` `make` |
+| 运行时包 | `libstdc++6` `libgcc-s1` `libopenblas0` `libasound2t64` | `libstdc++` `libgcc` `alsa-lib` `ffmpeg` |
+| 系统库目录 | `/usr/lib/x86_64-linux-gnu` | `/usr/lib64` |
+| 工具链断言 | `dpkg -l` | `rpm -qa` |
+| ffmpeg | 从仓库拷贝预编译 .so 到 `/opt/ffmpeg` | 用发行版原生包（保证 ABI 对齐） |
+
+### 两个容易踩的坑
+
+**1. `openssl-devel` 必须显式安装。** `src/websocket/CMakeLists.txt` 里有 `find_package(OpenSSL REQUIRED)`。Ubuntu 那条流水线没装 `libssl-dev` 也能过，是因为 GitHub 的 `ubuntu-24.04` runner 预装了它 —— openEuler 基础镜像没有这个前提，缺了会直接 configure 失败。openEuler 的 openssl 是 3.0.12，SONAME 仍是 `libssl.so.3`，与镜像里 builder 编出的 3.6.1 同 SONAME，可直接覆盖（和 Ubuntu 版「链 3.0.x、跑 3.6.1」的策略一致）。
+
+**2. 不要装 `openblas`。** openEuler 的 `openblas` 包会**反向依赖 `openblas-devel`**（SONAME 符号链接放在 devel 里），还会拖进 `pkgconf` / `libgfortran` / `libgomp` / `*-srpm-macros`，直接破坏「运行镜像不含开发包」这一目标。而项目根本不需要 BLAS —— `onnxruntime` 的 DT_NEEDED 里没有 `libopenblas`（BLAS/GOMP/gfortran 符号数为 0），本项目 `EXTRA_LIBS = pthread yaml-cpp csrc kaldi-decoder fst glog gflags` 同样不含 BLAS。实测依赖闭包：装 openblas = 48 包（命中 `openblas-devel`），不装 = **28 包、零编译器/开发包**。
+
+### 离线交付
+
+CI 的 `build-image-openeuler` 会额外产出 `funasr-wss-openeuler-arm64.tar.gz`（`docker save | gzip`）并作为 artifact 上传，用于客户内网离线导入。
+
+若客户环境无法访问 Docker Hub，基础镜像可改用官方 rootfs 包：
+
+```
+https://mirrors.aliyun.com/openeuler/openEuler-24.03-LTS/docker_img/aarch64/openEuler-docker.aarch64.tar.xz
+# sha256: c5742df6c1230bc326fd22f0f358654adc4fb4ca6dbce23d8ed044fd1d47b65e
+```
+
+### 龙芯 LoongArch64 尚未支持
+
+如果目标 CPU 包含龙芯，本方案不适用，阻塞点有四个：Microsoft 不提供 LoongArch64 的 ONNX Runtime 预编译二进制；仓库里的 ffmpeg 只有 linux64/linuxarm64；Dockerfile 的 OpenSSL Configure 目标只映射了 x86_64/aarch64；CI 没有 LoongArch runner（只能 QEMU 模拟，编 ORT 极慢）。
+
 > 已知短板：镜像里没有 Python、CI 也没挂载模型，所以 `test-image-e2e` 目前是空跑（服务端启动即退出，脚本用 `|| true` 吞掉了失败），检测不到运行时回归。真正的兜底是 `test-image` 里的 `--help` 冒烟测试（exec 时会解析整个 `DT_NEEDED` 闭包）和上面的工具链断言。
 
 ## 架构详解
