@@ -75,6 +75,7 @@ RUN set -eu; \
       *)       KYARCH="$(uname -m)" ;; \
     esac; \
     echo "Kylin repo arch: ${KYARCH}"; \
+    mkdir -p /etc/yum.repos.d; \
     rm -f /etc/yum.repos.d/*.repo; \
     { \
       echo "[kylin-base]"; \

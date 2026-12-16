@@ -312,6 +312,8 @@ docker build -f src/websocket/docker/Dockerfile.kylin \
 
 若贵方已有授权的麒麟基础镜像，直接 `--build-arg BASE_IMAGE=<你们的镜像>` 即可，无需改 Dockerfile。
 
+脚本内部做的事：引导容器（公开的 openEuler，仅用来跑 dnf）+ `dnf --installroot` 把麒麟的包装进容器内的 `/out` → 打成 tar 流 → 校验完整性 → `docker import` 成镜像。因为 `--installroot` 与引导容器文件系统隔离，**装进 rootfs 的是麒麟自己的 glibc 2.28**，引导容器是哪个发行版不影响结果。
+
 ## 与 openEuler 版的差异说明
 - **基础镜像需自建**：麒麟容器镜像受限访问，官方 yum 源公开可用，脚本用引导容器 + `dnf --installroot` 产出真正的麒麟 V10 SP3 rootfs。
 - **二进制必须在麒麟内编译**：Ubuntu 24.04 编出的二进制需要 `GLIBC_2.34` + `GLIBCXX_3.4.32`，麒麟（glibc 2.28 / libstdc++ 7.3.0）跑不了。CI 有 ABI 上限断言守着（`GLIBC_ <= 2.28`、`GLIBCXX_ <= 3.4.24`）。

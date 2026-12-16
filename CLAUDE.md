@@ -258,6 +258,16 @@ ARCH=aarch64 ./src/websocket/docker/build-kylin-base.sh
 
 若贵方已有可用的麒麟基础镜像，`Dockerfile.kylin` 支持 `--build-arg BASE_IMAGE=<你们的镜像>` 覆盖，无需改文件。
 
+#### build-kylin-base.sh 里踩过的三个坑
+
+**1. rootfs 不要落在 host 上。** 最初把 `$WORKDIR` bind mount 进容器，`dnf --installroot` 以 root 身份写入后，host 上的普通用户**无权删除**（CI 报了一屏 `rm: cannot remove '/tmp/tmp.XXXX/usr/sbin/...': Permission denied`）。现在改成 rootfs 全程留在容器内，容器结束时 `tar` 成流写到 host 的临时文件（该文件属 host 用户，可正常删除），再 `docker import`。
+
+**2. tar 流必须独占 stdout。** 不能用 `exec 1>&2` 把 stdout 整体指向 stderr —— 那样 tar 也跟着进了 stderr，管道给 `docker import` 的就是垃圾（实测 `tar: This does not look like a tar archive`）。正确做法是 **stdout（fd 1）只留给 tar**，所有 dnf 日志与 `echo` 逐条用 `>&2` 重定向。
+
+**3. 必须装 `kylin-release`。** `/etc/os-release`、`/etc/kylin-release`、`/etc/system-release` 都由它提供，缺了就没有发行版标识，脚本里的「校验 rootfs 确实是麒麟」会直接失败。
+
+另外脚本会先 `tar -tf` 校验 tar 流完整性，再 `docker import` —— 容器内安装失败时 tar 是不完整的，必须在这里就挡住，否则会导出一个半截镜像而真正的错误被掩盖。
+
 ### 麒麟版不用自编 OpenSSL 的原因
 
 openEuler 版的做法是「二进制链系统 OpenSSL 3.0.x（`libssl.so.3`）→ 运行期用自编 3.6.1 覆盖同 SONAME 的库」。这招在麒麟上**不成立** —— 麒麟自带 OpenSSL 1.1.1f，SONAME 是 `libssl.so.1.1`，与 `libssl.so.3` 是两套不同的 ABI，覆盖后没有任何东西会用到它。

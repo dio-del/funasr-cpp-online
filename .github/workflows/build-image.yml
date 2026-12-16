@@ -901,6 +901,7 @@ jobs:
                 *)       KYARCH="$(uname -m)" ;;
               esac
               rm -f /etc/yum.repos.d/*.repo
+              mkdir -p /etc/yum.repos.d
               {
                 echo "[kylin-base]"
                 echo "name=Kylin V10 SP3 - base"
