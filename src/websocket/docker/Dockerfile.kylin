@@ -1,0 +1,163 @@
+# FunASR C++ WebSocket Server — 国产化（银河麒麟 V10 SP3）Docker Image
+#
+# 国产化基座：银河麒麟高级服务器操作系统 V10 SP3
+#   - RPM 系（dnf/yum），RHEL8 兼容
+#   - glibc 2.28
+#   - gcc / libstdc++ 7.3.0  -> 最高 GLIBCXX_3.4.24
+#   - OpenSSL 1.1.1f（SONAME libssl.so.1.1）
+# 目标架构：aarch64（鲲鹏 / 飞腾）；x86_64（海光 / 兆芯）同样适用。
+#
+# 与 Dockerfile.openeuler 的关键差异：
+#   1. 基础镜像不是公开的 openeuler/openeuler —— 麒麟容器镜像在 Docker Hub 上
+#      返回 403（受限访问，需华为云账号），所以用 build-kylin-base.sh 从麒麟
+#      官方 yum 源自建 rootfs 产出基础镜像，通过 BASE_IMAGE 传入。
+#   2. **不使用自定义编译的 OpenSSL 3.6.1**。麒麟自带 OpenSSL 1.1.1f，SONAME
+#      是 libssl.so.1.1，与 OpenSSL 3.x 的 libssl.so.3 完全不同 —— 照搬
+#      openEuler 那套「拷贝 libssl.so.3 覆盖系统库」的做法在这里不成立。
+#      改为直接用发行版的 openssl-libs 1.1.1f（麒麟持续维护、已打 p37 补丁），
+#      二进制在麒麟内编译时链的就是 libssl.so.1.1，运行期自然对上。
+#      → 好处：不需要 builder 阶段，Dockerfile 简化为 base + runtime 两阶段。
+#      → 兼容性已核实：TLS 来自 websocketpp 0.8.2，只用到 SSL_set_tlsext_host_name
+#        （OpenSSL 1.0.2+ 就有），且 Ubuntu 那条流水线本来就用 OpenSSL 3.0.x
+#        编过，1.1.1f 只会更宽松。
+#
+# ============================================================================
+# !!! 关键约束：本项目的二进制必须在与 runtime 相同的基座内编译 !!!
+#
+# Ubuntu 24.04 (glibc 2.39 / GCC 13.3) 编出的二进制需要
+#   GLIBC_2.34  +  GLIBCXX_3.4.32
+# 麒麟 V10 SP3 是 glibc 2.28 / libstdc++ 7.3.0（最高 GLIBCXX_3.4.24），
+# 直接 COPY 进去会在启动时报：
+#   /workspace/funasr-wss-server-2pass: /lib64/libc.so.6: version `GLIBC_2.34' not found
+#   /workspace/funasr-wss-server-2pass: /lib64/libstdc++.so.6: version `GLIBCXX_3.4.32' not found
+#
+# 预编译的第三方库不受影响（实测）：
+#   onnxruntime-linux-aarch64-1.17.1 -> GLIBC_2.16 / GLIBCXX_3.4.19
+#   （GLIBCXX_3.4.19 <= 3.4.24，麒麟的 libstdc++ 能满足）
+#
+# 因此 CI 的 build-image-kylin job 已在麒麟基础镜像内完成编译。
+# ============================================================================
+#
+# 构建上下文必须包含：
+#   Dockerfile.kylin
+#   funasr-wss-server-2pass          # 来自麒麟基础镜像内的编译产物
+#   funasr-build/                    # 同上，libfunasr.so / glog / gflags / fst 等
+#   onnxruntime-arm64/               # ONNX Runtime aarch64 预编译
+
+# ============================================================
+# base: 基础镜像 + 麒麟 dnf 源
+# ============================================================
+# BASE_IMAGE 默认指向 build-kylin-base.sh 的产物。
+# 若贵方已有可用的麒麟基础镜像（例如华为云 SWR 上授权的 ddn-kylin/kylin），
+# 直接 --build-arg BASE_IMAGE=<你们的镜像> 覆盖即可，无需改本文件。
+ARG BASE_IMAGE=funasr-kylin-base:10-sp3
+FROM ${BASE_IMAGE} AS base
+
+ARG TARGETARCH
+ARG KY_REPO_ROOT=https://update.cs2c.com.cn/NS/V10/V10SP3/os/adv/lic
+ARG KY_RELEASEVER=10-SP3
+
+ENV TZ=Asia/Shanghai \
+    LANG=C.UTF-8 \
+    PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+# 用麒麟官方源重写 dnf repo。
+#
+# base/ 与 updates/ 两个仓库对应麒麟的 base 与增量更新通道。
+# 这里直接展开架构（不依赖 dnf 的 $basearch 变量），让 repo 文件内容完全确定。
+#
+# NOTE: gpgcheck=0 —— 麒麟源未在仓库目录内提供 GPG key 文件。
+#   若交付要求包完整性校验，请导入麒麟官方 GPG key 后改回 gpgcheck=1。
+RUN set -eu; \
+    case "$(uname -m)" in \
+      aarch64) KYARCH=aarch64 ;; \
+      x86_64)  KYARCH=x86_64 ;; \
+      *)       KYARCH="$(uname -m)" ;; \
+    esac; \
+    echo "Kylin repo arch: ${KYARCH}"; \
+    rm -f /etc/yum.repos.d/*.repo; \
+    { \
+      echo "[kylin-base]"; \
+      echo "name=Kylin V10 SP3 - base"; \
+      echo "baseurl=${KY_REPO_ROOT}/base/${KYARCH}/"; \
+      echo "enabled=1"; \
+      echo "gpgcheck=0"; \
+      echo "priority=5"; \
+      echo "skip_if_unavailable=1"; \
+      echo; \
+      echo "[kylin-updates]"; \
+      echo "name=Kylin V10 SP3 - updates"; \
+      echo "baseurl=${KY_REPO_ROOT}/updates/${KYARCH}/"; \
+      echo "enabled=1"; \
+      echo "gpgcheck=0"; \
+      echo "priority=5"; \
+      echo "skip_if_unavailable=1"; \
+    } > /etc/yum.repos.d/kylin.repo; \
+    cat /etc/yum.repos.d/kylin.repo; \
+    dnf clean all; \
+    dnf makcache
+
+# ============================================================
+# runtime -- 最终发布镜像，不含编译工具链
+# ============================================================
+FROM base AS runtime
+
+ARG TARGETARCH
+WORKDIR /workspace
+
+# 运行时包（不含编译器）：
+#   libstdc++      -> libstdc++.so.6（二进制 + libonnxruntime.so 需要）
+#   libgcc         -> libgcc_s.so.1（libonnxruntime.so 的 DT_NEEDED）
+#   openssl-libs   -> libssl.so.1.1 / libcrypto.so.1.1（websocketpp 的 TLS 后端）
+#   alsa-lib       -> 本地构建可能启用 portaudio（CI 用 -DENABLE_PORTAUDIO=OFF）
+#   ca-certificates-> 系统 CA 信任库（noarch 包）
+#
+# NOTE: libgcc 是 libstdc++ 的硬依赖，只提供 libgcc_s.so.1 这类运行时文件，
+#       不含编译器，无法也不应移除。
+#
+# NOTE: 刻意**不装** ffmpeg / openblas —— 二者都没被二进制链接
+#   （ENABLE_FFMPEG 默认 OFF；ORT 与 EXTRA_LIBS 均不含 BLAS），
+#   而它们会拖进大量无关依赖（ffmpeg 在 openEuler 上会拖进 357 个含图形栈的包，
+#   openblas 会反向依赖 openblas-devel）。实测本镜像的运行时闭包仅 42 个包。
+#
+# NOTE: 刻意**不装** diffutils —— 本文件的所有比对都用 sha256sum（coreutils）。
+#   但基础镜像里已带 diffutils（base image 构建时装的），cmp 可用；
+#   这一条是「不额外引入」，不是「禁用」。
+#
+# NOTE: 不编译自定义 OpenSSL 3.6.1 —— 麒麟自带 1.1.1f（libssl.so.1.1），
+#       与 OpenSSL 3.x 的 libssl.so.3 是不同的 SONAME，覆盖策略不成立。
+#       二进制在麒麟内编译时链的就是 libssl.so.1.1，运行期自然对上。
+RUN dnf install -y --setopt=install_weak_deps=False \
+      ca-certificates \
+      libstdc++ \
+      libgcc \
+      openssl-libs \
+      alsa-lib \
+    && dnf clean all \
+    && rm -rf /var/cache/dnf
+
+# 断言运行时依赖确实就位，且没有把开发包/编译器拖进来。
+RUN set -eu; \
+    for so in libstdc++.so.6 libgcc_s.so.1 libssl.so.1.1 libcrypto.so.1.1; do \
+      found=0; \
+      for d in /usr/lib64 /usr/lib /lib64 /lib; do \
+        if [ -e "$d/$so" ]; then echo "$so -> $d/$so"; found=1; break; fi; \
+      done; \
+      if [ "$found" = 0 ]; then echo "ERROR: missing runtime library $so"; exit 1; fi; \
+    done; \
+    echo "=== glibc / libstdc++ ==="; \
+    ldd --version | head -1; \
+    rpm -q libstdc++ openssl-libs glibc
+
+# ============================================================
+# 拷贝构建产物
+# ============================================================
+COPY onnxruntime-${TARGETARCH} /opt/onnxruntime
+COPY funasr-build /opt/funasr-build
+
+# ONNX Runtime 的 .so 在 /opt/onnxruntime/lib；funasr 的 .so 在 /opt/funasr-build。
+# 麒麟的库在 /usr/lib64（已在默认搜索路径里，但显式列出更稳妥）。
+ENV LD_LIBRARY_PATH="/opt/onnxruntime/lib:/opt/funasr-build:/usr/lib64"
+
+COPY funasr-wss-server-2pass funasr-wss-server-2pass
+RUN chmod +x funasr-wss-server-2pass

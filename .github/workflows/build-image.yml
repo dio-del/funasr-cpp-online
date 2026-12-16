@@ -835,3 +835,278 @@ jobs:
             exit $rc'
 
           echo "==> Toolchain check passed"
+
+  # ==========================================================
+  # Job 7: 国产化镜像（银河麒麟 V10 SP3 / arm64）
+  #
+  # 与 openEuler 版的差异：
+  #   1. 基础镜像不是公开镜像 —— 麒麟容器镜像在 Docker Hub 返回 403（需授权），
+  #      所以先用 build-kylin-base.sh 从麒麟官方 yum 源自建 rootfs。
+  #   2. 不编译自定义 OpenSSL 3.6.1 —— 麒麟自带 1.1.1f（libssl.so.1.1），
+  #      SONAME 与 OpenSSL 3.x 的 libssl.so.3 不同，覆盖策略不成立。
+  #   3. ABI 上限更低：glibc 2.28 / GLIBCXX_3.4.24（麒麟是 gcc 7.3.0）。
+  # ==========================================================
+  build-image-kylin:
+    name: Build image (Kylin V10 SP3 arm64)
+    runs-on: ubuntu-24.04-arm
+    env:
+      KY_ARCH: aarch64
+      KY_BASE_IMAGE: funasr-kylin-base:10-sp3
+      KY_IMAGE: ghcr.io/${{ github.repository_owner }}/funasr-wss:kylin-arm64-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare ONNX Runtime (aarch64)
+        run: |
+          set -euo pipefail
+          ONNX_NAME="onnxruntime-linux-aarch64-1.17.1"
+          ONNX_URL="https://github.com/microsoft/onnxruntime/releases/download/v1.17.1/onnxruntime-linux-aarch64-1.17.1.tgz"
+          mkdir -p "${ONNX_NAME}"
+          wget -q "$ONNX_URL" -O /tmp/onnxruntime.tgz
+          tar -xzf /tmp/onnxruntime.tgz --strip-components=1 -C "${ONNX_NAME}"
+          test -f "${ONNX_NAME}/lib/libonnxruntime.so" \
+            || { echo "::error::libonnxruntime.so missing"; exit 1; }
+          ls "${ONNX_NAME}/lib" | head -5
+
+      - name: Build Kylin base image from official Kylin repos
+        # 麒麟的容器镜像不公开（Docker Hub 返回 403），但官方 yum 源是公开的。
+        # 这里用引导容器 + dnf --installroot 把麒麟的包装进空目录，
+        # 产出一个货真价实的「银河麒麟 V10 SP3」rootfs。
+        run: |
+          set -euo pipefail
+          ARCH="$KY_ARCH" IMAGE="$KY_BASE_IMAGE" \
+            bash src/websocket/docker/build-kylin-base.sh
+
+          echo "==> 校验基础镜像确实是麒麟"
+          docker run --rm "$KY_BASE_IMAGE" /bin/sh -c \
+            'cat /etc/os-release; echo "---"; ldd --version | head -1; rpm -q glibc libstdc++ openssl-libs'
+
+      - name: Compile inside the Kylin base image
+        # 编译基座必须 == 运行基座。麒麟 V10 SP3 是 glibc 2.28 +
+        # libstdc++ 7.3.0 (GLIBCXX_3.4.24)，编出来的二进制不能引用比这更高
+        # 的符号版本，否则在同款镜像里也会启动失败。
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$PWD:/src" -w /src \
+            "$KY_BASE_IMAGE" \
+            bash -euxo pipefail -c '
+              # --- 切换到麒麟官方 dnf 源（与 Dockerfile.kylin 一致）---
+              KY_REPO_ROOT=https://update.cs2c.com.cn/NS/V10/V10SP3/os/adv/lic
+              case "$(uname -m)" in
+                aarch64) KYARCH=aarch64 ;;
+                x86_64)  KYARCH=x86_64 ;;
+                *)       KYARCH="$(uname -m)" ;;
+              esac
+              rm -f /etc/yum.repos.d/*.repo
+              {
+                echo "[kylin-base]"
+                echo "name=Kylin V10 SP3 - base"
+                echo "baseurl=${KY_REPO_ROOT}/base/${KYARCH}/"
+                echo "enabled=1"; echo "gpgcheck=0"
+                echo "[kylin-updates]"
+                echo "name=Kylin V10 SP3 - updates"
+                echo "baseurl=${KY_REPO_ROOT}/updates/${KYARCH}/"
+                echo "enabled=1"; echo "gpgcheck=0"
+              } > /etc/yum.repos.d/kylin.repo
+
+              # --- 编译依赖 ---
+              # openssl-devel 是**必需**的：src/websocket/CMakeLists.txt 里有
+              #   find_package(OpenSSL REQUIRED)
+              # 缺了它 cmake configure 直接失败。Ubuntu 那条流水线之所以没
+              # 显式装 libssl-dev，是因为 GitHub 的 ubuntu-24.04 runner
+              # 预装了它 —— 麒麟基础镜像没有这个前提。
+              # 麒麟的 openssl-devel 是 1.1.1f（libssl.so.1.1），二进制链的
+              # 就是它，运行期由 openssl-libs 1.1.1f 提供 —— SONAME 自然对上。
+              dnf install -y --setopt=install_weak_deps=False \
+                gcc gcc-c++ make cmake perl tar gzip git which file \
+                openssl-devel
+
+              # --- 编译 ---
+              cmake -S src/websocket -B build \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DENABLE_PORTAUDIO=OFF \
+                -DONNXRUNTIME_DIR=/src/onnxruntime-linux-aarch64-1.17.1 \
+                -DCMAKE_CXX_FLAGS="-Wno-error=missing-template-keyword -Wno-error -Wno-error=unused-but-set-variable -Wno-error=deprecated-declarations -I /src/onnxruntime-linux-aarch64-1.17.1/include"
+              cmake --build build --parallel "$(nproc)"
+
+              # --- ABI 上限断言 ---
+              check_le() {
+                actual="$1"; limit="$2"; label="$3"
+                if [ "$(printf "%s\n%s\n" "$actual" "$limit" | sort -V | tail -1)" != "$limit" ]; then
+                  echo "::error::${label} ${actual} exceeds runtime baseline ${limit}"
+                  exit 1
+                fi
+                echo "${label} ${actual} <= ${limit}  OK"
+              }
+              BIN=build/bin/funasr-wss-server-2pass
+              file "$BIN"
+              MAXG=$(readelf --version-info "$BIN" | grep -oE "GLIBC_[0-9.]+" | sed "s/GLIBC_//" | sort -uV | tail -1)
+              MAXX=$(readelf --version-info "$BIN" | grep -oE "GLIBCXX_[0-9.]+" | sed "s/GLIBCXX_//" | sort -uV | tail -1)
+              echo "binary max GLIBC_   = ${MAXG}"
+              echo "binary max GLIBCXX_ = ${MAXX}"
+              check_le "$MAXG" "2.28"  "GLIBC_"
+              check_le "$MAXX" "3.4.24" "GLIBCXX_"
+
+              # --- OpenSSL SONAME 断言 ---
+              # 麒麟是 OpenSSL 1.1.1f -> libssl.so.1.1（不是 libssl.so.3！）。
+              # 二进制必须链 libssl.so.1.1，否则运行期找不到库。
+              NEEDED=$(readelf -d "$BIN" | grep -oE "lib(ssl|crypto)\.so\.[0-9.]+" | sort -u)
+              echo "binary OpenSSL NEEDED = ${NEEDED}"
+              if [ -z "$NEEDED" ]; then
+                echo "::warning::binary has no OpenSSL DT_NEEDED entry (SSL may be disabled)"
+              else
+                echo "$NEEDED" | grep -q "libssl.so.1.1" \
+                  || { echo "::error::binary does not link libssl.so.1.1"; exit 1; }
+              fi
+
+              # --- 运行期依赖可解析性预检 ---
+              echo "=== ldd ==="
+              ldd "$BIN" | grep "not found" && { echo "::error::unresolved shared libraries"; exit 1; } || true
+              ldd "$BIN" | head -20
+            '
+
+      - name: Stage binary and shared libraries
+        run: |
+          set -euo pipefail
+          mkdir -p dist-kylin-arm64 funasr-build-kylin
+          cp build/bin/funasr-wss-server-2pass dist-kylin-arm64/
+          find build -maxdepth 5 \( -name "*.so" -o -name "*.so.*" \) \
+               -exec cp -P {} funasr-build-kylin/ \; 2>/dev/null || true
+          echo "=== dist ==="; ls -la dist-kylin-arm64
+          echo "=== funasr-build ==="; ls -la funasr-build-kylin | head -20
+
+      - name: Assemble Docker build context
+        run: |
+          set -euo pipefail
+          rm -rf docker-build-context-kylin
+          mkdir -p docker-build-context-kylin
+          cp src/websocket/docker/Dockerfile.kylin docker-build-context-kylin/Dockerfile.kylin
+          cp dist-kylin-arm64/funasr-wss-server-2pass docker-build-context-kylin/
+          # cp -rL: 展开指向上下文之外的软链接，docker build 无法解析它们
+          cp -rL onnxruntime-linux-aarch64-1.17.1 docker-build-context-kylin/onnxruntime-arm64
+          cp -rL funasr-build-kylin docker-build-context-kylin/funasr-build
+          ls -la docker-build-context-kylin
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build image
+        # 这里刻意用原生 docker build 而不是 buildx：
+        # 基础镜像 funasr-kylin-base:10-sp3 是本地刚构建出来的，
+        # buildx 的独立 builder 看不到本地镜像存储；docker driver 能直接用。
+        # 只做 arm64，不需要 manifest list。
+        run: |
+          set -euo pipefail
+          docker build \
+            -f docker-build-context-kylin/Dockerfile.kylin \
+            --build-arg BASE_IMAGE="$KY_BASE_IMAGE" \
+            --target runtime \
+            -t "$KY_IMAGE" \
+            -t "ghcr.io/${{ github.repository_owner }}/funasr-wss:${{ github.sha }}-kylin-arm64" \
+            docker-build-context-kylin
+
+      - name: Push image
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          docker push "$KY_IMAGE"
+          docker push "ghcr.io/${{ github.repository_owner }}/funasr-wss:${{ github.sha }}-kylin-arm64"
+
+      - name: Export image tarball (offline delivery)
+        # 信创交付常见形态：离线导入客户内网。
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          docker save "$KY_IMAGE" | gzip > funasr-wss-kylin-arm64.tar.gz
+          ls -lh funasr-wss-kylin-arm64.tar.gz
+
+      - name: Upload image tarball
+        if: always() && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: funasr-wss-kylin-arm64-image
+          path: funasr-wss-kylin-arm64.tar.gz
+          if-no-files-found: warn
+
+  # ==========================================================
+  # Job 8: 麒麟镜像冒烟测试
+  # ==========================================================
+  test-image-kylin:
+    name: Smoke test image (Kylin arm64)
+    needs: build-image-kylin
+    runs-on: ubuntu-24.04-arm
+    env:
+      KY_IMAGE: ghcr.io/${{ github.repository_owner }}/funasr-wss:kylin-arm64-latest
+
+    steps:
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull and smoke-test the image
+        run: |
+          set -euo pipefail
+          echo "==> Pulling $KY_IMAGE"
+          docker pull --platform linux/arm64 "$KY_IMAGE"
+
+          echo "==> Running binary with --help"
+          docker run --rm --platform linux/arm64 \
+            --entrypoint /workspace/funasr-wss-server-2pass \
+            "$KY_IMAGE" \
+            --help 2>&1 | tee /tmp/help.txt
+
+          grep -q "funasr-wss-server-2pass" /tmp/help.txt
+          grep -q "model-dir" /tmp/help.txt
+          echo "==> Smoke test passed"
+
+      - name: Assert the runtime image carries no compiler toolchain
+        run: |
+          set -euo pipefail
+
+          docker run --rm --platform linux/arm64 \
+            --entrypoint rpm "$KY_IMAGE" -qa > /tmp/rpm.txt
+
+          echo "==> gcc-family packages in the image:"
+          grep -E '^(gcc|g\+\+|cpp|gfortran|binutils|make)' /tmp/rpm.txt || echo "(none)"
+
+          # 1) 编译工具链：包名精确匹配
+          bad="$(grep -E '^(gcc|g\+\+|cpp|gfortran|gcc-gfortran|binutils|make|cmake|automake|autoconf|libtool|pkgconf|pkgconf-m4|rpm-build|rpmdevtools|elfutils|redhat-rpm-config|systemd-devel|dbus-devel)' \
+                 /tmp/rpm.txt | grep -vE '^libgcc-[0-9]' || true)"
+          # 2) 任何 -devel 结尾的包（头文件/静态库）
+          devel="$(grep -E -- '-devel$' /tmp/rpm.txt || true)"
+          if [ -n "$bad" ]; then
+            echo "::error::compiler toolchain found in the runtime image: $bad"
+            exit 1
+          fi
+          if [ -n "$devel" ]; then
+            echo "::error::development packages found in the runtime image: $devel"
+            exit 1
+          fi
+
+          echo "==> 发行版 / glibc / OpenSSL:"
+          docker run --rm --platform linux/arm64 --entrypoint /bin/sh "$KY_IMAGE" -c \
+            'cat /etc/os-release | head -4; ldd --version | head -1; rpm -q openssl-libs'
+
+          echo "==> Shared library resolution (must have no 'not found'):"
+          docker run --rm --platform linux/arm64 --entrypoint /bin/sh "$KY_IMAGE" -c '
+            rc=0
+            for f in /workspace/funasr-wss-server-2pass /opt/funasr-build/*.so* /opt/onnxruntime/lib/*.so*; do
+              [ -e "$f" ] || continue
+              miss=$(ldd "$f" 2>/dev/null | grep "not found" || true)
+              if [ -n "$miss" ]; then echo "$miss  <-- $f"; rc=1; fi
+            done
+            exit $rc'
+
+          echo "==> Toolchain check passed"

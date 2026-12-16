@@ -245,3 +245,76 @@ echo "c5742df6c1230bc326fd22f0f358654adc4fb4ca6dbce23d8ed044fd1d47b65e  openEule
 - **运行镜像不含任何编译工具链/开发包**：实测运行时依赖闭包 69 个包，零 `gcc` / `make` / `*-devel`。CI 的 `test-image-openeuler` job 有断言守着，并会扫描所有 `.so` 的 `ldd` 结果，出现 `not found` 即失败。
 - **不安装 ffmpeg / openblas**：二者都未被二进制链接（`ENABLE_FFMPEG` 默认 OFF），而 openEuler 的 `ffmpeg-libs` 会拖进 357 个包含图形栈的包、`openblas` 会拖进 `openblas-devel`。
 - 龙芯（LoongArch64）暂不支持，原因见 [CLAUDE.md](CLAUDE.md)。
+
+---
+
+# 5、国产化镜像（银河麒麟 V10 SP3 / arm64）
+> 适合：招标点名「银河麒麟」的信创交付场景
+> 基座：银河麒麟高级服务器操作系统 V10 SP3（glibc 2.28 / gcc 7.3.0 / OpenSSL 1.1.1f）
+> 架构：aarch64（鲲鹏 / 飞腾）
+> 镜像由 GitHub Actions 在 CI 里构建并推送到 GHCR，同时产出离线 tar 包
+
+## 拉取镜像
+```bash
+docker pull ghcr.io/dio-del/funasr-wss:kylin-arm64-latest --platform linux/arm64
+```
+
+## 改成本地固定 tag（防止 latest 漂移）
+```bash
+docker tag ghcr.io/dio-del/funasr-wss:kylin-arm64-latest funasr-kylin-arm64-20260716-djh:latest
+```
+
+## docker 启动流程（麒麟 arm64 镜像）
+```bash
+docker run -d \
+    --platform linux/arm64 \
+    -p 10095:10095 \
+    --name funasr-wss-kylin-arm64 \
+    -v /mnt/c/Users/xuptd/Desktop/CMB-WSL/funasr-cpp-online/models:/home/funasr/models \
+    funasr-kylin-arm64-20260716-djh:latest \
+    /workspace/funasr-wss-server-2pass \
+    --download-model-dir /home/funasr/models \
+    --model-dir damo/speech_paraformer-large-vad-punc_asr_nat-zh-cn-16k-common-vocab8404-onnx \
+    --online-model-dir damo/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-online-onnx \
+    --vad-dir damo/speech_fsmn_vad_zh-cn-16k-common-onnx \
+    --punc-dir damo/punc_ct-transformer_zh-cn-common-vad_realtime-vocab272727-onnx \
+    --itn-dir thuduj12/fst_itn_zh \
+    --lm-dir damo/speech_ngram_lm_zh-cn-ai-wesp-fst \
+    --port 10095
+```
+
+## 查看日志 / 停止 / 删除
+```bash
+docker logs -f funasr-wss-kylin-arm64
+docker stop funasr-wss-kylin-arm64
+docker rm funasr-wss-kylin-arm64
+```
+
+## 离线交付（客户内网无外网时）
+CI 会同时产出 `funasr-wss-kylin-arm64.tar.gz` 作为 artifact，导入方式：
+```bash
+gunzip -c funasr-wss-kylin-arm64.tar.gz | docker load
+```
+
+## 本地构建（可选）
+麒麟的容器镜像在 Docker Hub 返回 **403**（需华为云账号授权），但**官方 yum 源是公开的**。
+仓库里提供了从官方源自建基础镜像的脚本：
+
+```bash
+# 1) 构建麒麟基础镜像（产物 funasr-kylin-base:10-sp3）
+ARCH=aarch64 bash src/websocket/docker/build-kylin-base.sh
+
+# 2) 构建应用镜像
+docker build -f src/websocket/docker/Dockerfile.kylin \
+  --build-arg BASE_IMAGE=funasr-kylin-base:10-sp3 \
+  -t funasr-wss-kylin:arm64 <构建上下文>
+```
+
+若贵方已有授权的麒麟基础镜像，直接 `--build-arg BASE_IMAGE=<你们的镜像>` 即可，无需改 Dockerfile。
+
+## 与 openEuler 版的差异说明
+- **基础镜像需自建**：麒麟容器镜像受限访问，官方 yum 源公开可用，脚本用引导容器 + `dnf --installroot` 产出真正的麒麟 V10 SP3 rootfs。
+- **二进制必须在麒麟内编译**：Ubuntu 24.04 编出的二进制需要 `GLIBC_2.34` + `GLIBCXX_3.4.32`，麒麟（glibc 2.28 / libstdc++ 7.3.0）跑不了。CI 有 ABI 上限断言守着（`GLIBC_ <= 2.28`、`GLIBCXX_ <= 3.4.24`）。
+- **OpenSSL 用发行版的 1.1.1f**（`libssl.so.1.1`），不编译自定义 3.6.1 —— 两者 SONAME 不同，openEuler 那套「覆盖同 SONAME」的策略在麒麟上不成立。TLS 由 websocketpp 提供，兼容性已核实。
+- **运行镜像不含任何编译工具链/开发包**：实测运行时依赖闭包 42 个包，零 `gcc` / `make` / `*-devel`；CI 会扫描所有 `.so` 的 `ldd` 结果，出现 `not found` 即失败。
+- 三条国产化流水线互不影响：Ubuntu（amd64/arm64）、openEuler（arm64）、银河麒麟（arm64）。

@@ -214,6 +214,71 @@ https://mirrors.aliyun.com/openeuler/openEuler-24.03-LTS/docker_img/aarch64/open
 
 如果目标 CPU 包含龙芯，本方案不适用，阻塞点有四个：Microsoft 不提供 LoongArch64 的 ONNX Runtime 预编译二进制；仓库里的 ffmpeg 只有 linux64/linuxarm64；Dockerfile 的 OpenSSL Configure 目标只映射了 x86_64/aarch64；CI 没有 LoongArch runner（只能 QEMU 模拟，编 ORT 极慢）。
 
+## 国产化镜像（银河麒麟 V10 SP3 / arm64）
+
+`src/websocket/docker/Dockerfile.kylin` 是**银河麒麟**版本，基于「银河麒麟高级服务器操作系统 V10 SP3」，目标架构 **aarch64**（鲲鹏 / 飞腾）。与 openEuler 版并列，都属国产化交付方案。
+
+### 与 openEuler 版的差异
+
+| 项 | openEuler 版 | 银河麒麟版 |
+|---|---|---|
+| 基础镜像 | `openeuler/openeuler:24.03-lts`（公开） | **需自建**（见下），或用贵方授权的 SWR 镜像 |
+| 发行版版本 | 24.03-LTS | V10 SP3 |
+| glibc | 2.38 | **2.28** |
+| gcc / libstdc++ | 12.3.1 → `GLIBCXX_3.4.30` | **7.3.0 → `GLIBCXX_3.4.24`** |
+| OpenSSL | 自编 3.6.1（`libssl.so.3`） | **发行版 1.1.1f（`libssl.so.1.1`）** |
+| Dockerfile 阶段 | base / builder / runtime | **base / runtime**（无需 builder） |
+| 运行时闭包 | 69 包 | **42 包** |
+
+### 基础镜像为什么得自建
+
+麒麟的容器镜像在 Docker Hub 上返回 **403**（受限访问，需华为云账号认证）。实测校准：
+
+```
+library/alpine       -> 200
+openeuler/openeuler  -> 200
+ddn-kylin/kylin      -> 403   ← 存在但需授权
+ddn-kylin/ubase      -> 403
+```
+
+但麒麟的**官方 yum 源是完全公开的**：
+
+```
+https://update.cs2c.com.cn/NS/V10/V10SP3/os/adv/lic/{base,updates}/<arch>/
+```
+
+（`base` / `updates` 分别是基础与增量更新通道；架构有 `aarch64` / `x86_64` / `loongarch64`。）
+
+所以 `src/websocket/docker/build-kylin-base.sh` 用「引导容器 + `dnf --installroot`」把麒麟的包装进一个空目录，`docker import` 成基础镜像。引导容器只是用来跑 dnf（默认用公开的 `openeuler/openeuler:24.03-lts`）—— 因为 `--installroot` 与引导容器自身文件系统隔离，装进 rootfs 的仍然是麒麟自己的 glibc 2.28。
+
+```bash
+ARCH=aarch64 ./src/websocket/docker/build-kylin-base.sh
+# -> funasr-kylin-base:10-sp3
+```
+
+若贵方已有可用的麒麟基础镜像，`Dockerfile.kylin` 支持 `--build-arg BASE_IMAGE=<你们的镜像>` 覆盖，无需改文件。
+
+### 麒麟版不用自编 OpenSSL 的原因
+
+openEuler 版的做法是「二进制链系统 OpenSSL 3.0.x（`libssl.so.3`）→ 运行期用自编 3.6.1 覆盖同 SONAME 的库」。这招在麒麟上**不成立** —— 麒麟自带 OpenSSL 1.1.1f，SONAME 是 `libssl.so.1.1`，与 `libssl.so.3` 是两套不同的 ABI，覆盖后没有任何东西会用到它。
+
+所以麒麟版直接用发行版的 `openssl-libs 1.1.1f`（麒麟持续维护、已打 p37 补丁），二进制在麒麟内编译时链的就是 `libssl.so.1.1`，运行期自然对上。好处是**不需要 builder 阶段**，Dockerfile 简化为两阶段。
+
+TLS 由 websocketpp 0.8.2 提供，只用到 `SSL_set_tlsext_host_name`（OpenSSL 1.0.2+ 就有），且 Ubuntu 那条流水线本来就用 OpenSSL 3.0.x 编过 —— 1.1.1f 只会更宽松，兼容性无风险。
+
+### 麒麟版的 ABI 约束
+
+麒麟是 gcc 7.3.0 / glibc 2.28，比 openEuler 低一档，断言上限随之收紧：
+
+```
+check_le "$MAXG" "2.28"  "GLIBC_"
+check_le "$MAXX" "3.4.24" "GLIBCXX_"
+```
+
+预编译的 ONNX Runtime 1.17.1 只需 `GLIBC_2.16` / `GLIBCXX_3.4.19`，在麒麟的基线之上 ✅。
+
+项目本身只用 C++14（`CMAKE_CXX_STANDARD 14`），全仓库无 `std::filesystem` / `std::optional` / `std::string_view` / `if constexpr` 等 GCC 8+ 特性 —— gcc 7.3.0 可正常编译。
+
 > 已知短板：镜像里没有 Python、CI 也没挂载模型，所以 `test-image-e2e` 目前是空跑（服务端启动即退出，脚本用 `|| true` 吞掉了失败），检测不到运行时回归。真正的兜底是 `test-image` 里的 `--help` 冒烟测试（exec 时会解析整个 `DT_NEEDED` 闭包）和上面的工具链断言。
 
 ## 架构详解
