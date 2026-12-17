@@ -149,128 +149,21 @@ openssl-3.6.1.tar.gz
 3. `test-image` —— 冒烟测试：拉镜像，用 `--help` 跑一遍二进制，grep 检查 `funasr-wss-server-2pass` 和 `model-dir`；再断言**最终镜像里没有编译工具链**（`gcc` / `cpp` / `g++` / `make` / `binutils` 等，`gcc-N-base` 除外）且 `openssl version` 是 3.6.1。
 4. `test-image-e2e` —— 启动容器，等待 10095 端口，用 Python 客户端跑两个 wav，把转写结果作为 artifact 上传。**它不校验识别准确率** —— CER/WER 校验是后续待办。
 
-## 国产化镜像（openEuler / arm64）
-
-`src/websocket/docker/Dockerfile.openeuler` 是国产化版本，基于 `openeuler/openeuler:24.03-lts`（社区版、免费、RPM 系、glibc 2.38 / GCC 12.3.1），目标架构 **aarch64**（鲲鹏 / 飞腾）。
-
-**与 Ubuntu 版的根本差异 —— 编译基座必须等于运行基座。**
-
-Ubuntu 24.04（glibc 2.39 / GCC 13.3）编出的二进制需要 `GLIBC_2.34` + `GLIBCXX_3.4.32`；openEuler 24.03 是 glibc 2.38 / libstdc++ 12.3.1（最高 `GLIBCXX_3.4.30`）。直接 COPY 进去会在启动时报 `GLIBC_2.34 not found`。`-static-libstdc++` 只能解决 GLIBCXX，解决不了 GLIBC。
-
-所以 `build-image-openeuler` job **在 openEuler 容器内完成编译**（源码 bind mount 进容器，产物留在挂载目录），而不是在 runner 上编好再换皮。CI 里有一条 ABI 上限断言守着这个约束：
-
-```
-check_le "$MAXG" "2.38"  "GLIBC_"
-check_le "$MAXX" "3.4.30" "GLIBCXX_"
-```
-
-预编译的第三方库不受影响（实测 `onnxruntime-linux-aarch64-1.17.1` → `GLIBC_2.16` / `GLIBCXX_3.4.19`）。
-
-### 与 Ubuntu 版的逐项差异
-
-| 项 | Ubuntu 版 | openEuler 版 |
-|---|---|---|
-| 包管理 | apt | dnf（rpm） |
-| 源 | ports.ubuntu.com / mirrors.aliyun.com/ubuntu | mirrors.aliyun.com/openeuler 的 `OS` + `everything` + `update` 三个仓库 |
-| 编译工具链 | `build-essential` | `gcc` `gcc-c++` `make` |
-| 运行时包 | `libstdc++6` `libgcc-s1` `libopenblas0` `libasound2t64` | `libstdc++` `libgcc` `alsa-lib` `ca-certificates` |
-| 系统库目录 | `/usr/lib/x86_64-linux-gnu` | `/usr/lib64` |
-| 工具链断言 | `dpkg -l` | `rpm -qa` |
-| ffmpeg | 从仓库拷贝预编译 .so 到 `/opt/ffmpeg` | 不安装（`ENABLE_FFMPEG` 默认 OFF，未被链接） |
-
-openEuler 版的运行时依赖闭包实测 **69 个包**，零 `gcc` / `make` / `*-devel`。
-
-### CI 里推送 GHCR 的权限要求（踩过坑）
-
-国产化的 build job 必须显式声明：
-
-```yaml
-permissions:
-  contents: read
-  packages: write
-```
-
-**否则** `GITHUB_TOKEN` 无权推送 GHCR，报错是：
-
-```
-denied: installation not allowed to Write organization package
-```
-
-这不是构建问题，而是令牌权限问题。Ubuntu 的 `build-image` job 一直有这段声明，新增国产 job 时漏掉就会踩。
-
-### 交付不依赖 registry
-
-国产化的 build / test job 已经做到**完全不依赖 GHCR**：
-
-| 环节 | 做法 |
-|---|---|
-| 构建 | 原生 `docker build`（不用 buildx —— 国产化只做 arm64，且 buildx 的 `docker-container` driver 对 `--load` 的支持各版本不一致） |
-| 离线交付 | `docker save \| gzip` → 产物作为 **CI artifact** 上传，**无条件执行** |
-| 冒烟测试 | test job 下载 artifact → `docker load` → 基于本地镜像测试 |
-| 推送 GHCR | 独立步骤 + `continue-on-error: true`，**失败不阻断 job** |
-
-这样设计的理由：
-
-1. 信创交付的**核心产物就是离线 tar 包**，它不该被 registry 的可用性绑架。
-2. 推送失败不该连累构建与验证 —— 之前 `docker/build-push-action` 把 build 和 push 绑在一起，
-   一推失败整个 job 就红，后面的离线 tar 导出根本不会执行。
-3. 测的就是**最终交付给客户的那份产物**，而不是从 registry 重新拉的另一个副本。
-
-顺带的收益：PR 场景现在也会完整构建并验证国产化镜像（以前 `push: false` 等于跳过构建）。
-
-若推送持续失败，通常是仓库/组织的 package 权限没配好，可在组织
-**Settings → Packages → Package settings** 里把该 package 关联到本仓库，
-或改用 PAT（`packages: write` 权限）作为 `secrets` 传入。
-
-### 三个容易踩的坑
-
-**1. `openssl-devel` 必须显式安装。** `src/websocket/CMakeLists.txt` 里有 `find_package(OpenSSL REQUIRED)`。Ubuntu 那条流水线没装 `libssl-dev` 也能过，是因为 GitHub 的 `ubuntu-24.04` runner 预装了它 —— openEuler 基础镜像没有这个前提，缺了会直接 configure 失败。openEuler 的 openssl 是 3.0.12，SONAME 仍是 `libssl.so.3`，与镜像里 builder 编出的 3.6.1 同 SONAME，可直接覆盖（和 Ubuntu 版「链 3.0.x、跑 3.6.1」的策略一致）。
-
-**2. 不要用 `cmp`。** `cmp` 由 `diffutils` 包提供，而 `diffutils` 在 Debian/Ubuntu 是 `Priority: required` 的基础包，在 openEuler 的 RPM 基础镜像里却**不存在** —— 首次构建就因此报 `cmp: command not found`。改用 `sha256sum`（属于 `coreutils`，而 `coreutils` 是 `dnf` 自身的硬依赖，必然存在），顺带把逐字节比较升级成哈希比较。
-
-> 排查这类问题的通用手法：把 openEuler 仓库的 `repodata/primary.sqlite.bz2` 下载下来，用 sqlite3 读 `packages` / `requires` / `provides` / `files` 四张表，自行计算依赖闭包并反查每个命令由哪个包提供。
->
-> **两个坑**：(a) `pkgKey` 是各仓库独立的 rowid，合并多仓库时必须用 `(repo, key)` 复合键，否则依赖图错乱；(b) `provides` 里的库名形如 `libX11.so.6()(64bit)`，去掉 `(64bit)` 后要**同时**以简化名建索引，否则所有 `.so` 依赖都会漏算。
-
-**3. 不要装 `ffmpeg`，也不要装 `openblas`。**
-
-- `ffmpeg` 根本没被链接 —— `src/onnxruntime/CMakeLists.txt` 里是 `option(ENABLE_FFMPEG "..." OFF)`，默认关闭且无任何流程传 `-DENABLE_FFMPEG=ON`。Ubuntu 镜像同样不带 ffmpeg 运行时库。更严重的是 openEuler 的 `ffmpeg-libs` 硬依赖 `libX11`/`libcairo`/`libvpx`/`libx264`/`gtk3`/`qt5`/`python3`/`mesa`/`ghostscript`…，实测闭包会膨胀到 **357 个包**，且混进 `shadow-subid-devel`，直接触发 CI 的「运行镜像不得含 `-devel`」断言。
-- `openblas` 在 openEuler 会**反向依赖 `openblas-devel`**（SONAME 符号链接放在 devel 里），并拖进 `pkgconf` / `libgfortran` / `libgomp` / `*-srpm-macros`。而项目根本不需要 BLAS —— `onnxruntime` 的 DT_NEEDED 里没有 `libopenblas`（BLAS/GOMP/gfortran 符号数为 0），本项目 `EXTRA_LIBS = pthread yaml-cpp csrc kaldi-decoder fst glog gflags` 同样不含 BLAS。
-
-### CI 里的额外关卡
-
-`test-image-openeuler` 除了「无编译器/无 `-devel` 包」和「OpenSSL 为 3.6.1」两条断言，还会用 `ldd` 扫描镜像里所有 `.so`，**发现任何 `not found` 直接让 job 失败**。这条能拦住「二进制开了 `ENABLE_FFMPEG` 却没装 ffmpeg」这类缺库问题。
-
-### 离线交付
-
-CI 的 `build-image-openeuler` 会额外产出 `funasr-wss-openeuler-arm64.tar.gz`（`docker save | gzip`）并作为 artifact 上传，用于客户内网离线导入。
-
-若客户环境无法访问 Docker Hub，基础镜像可改用官方 rootfs 包：
-
-```
-https://mirrors.aliyun.com/openeuler/openEuler-24.03-LTS/docker_img/aarch64/openEuler-docker.aarch64.tar.xz
-# sha256: c5742df6c1230bc326fd22f0f358654adc4fb4ca6dbce23d8ed044fd1d47b65e
-```
-
-### 龙芯 LoongArch64 尚未支持
-
-如果目标 CPU 包含龙芯，本方案不适用，阻塞点有四个：Microsoft 不提供 LoongArch64 的 ONNX Runtime 预编译二进制；仓库里的 ffmpeg 只有 linux64/linuxarm64；Dockerfile 的 OpenSSL Configure 目标只映射了 x86_64/aarch64；CI 没有 LoongArch runner（只能 QEMU 模拟，编 ORT 极慢）。
-
 ## 国产化镜像（银河麒麟 V10 SP3 / arm64）
 
-`src/websocket/docker/Dockerfile.kylin` 是**银河麒麟**版本，基于「银河麒麟高级服务器操作系统 V10 SP3」，目标架构 **aarch64**（鲲鹏 / 飞腾）。与 openEuler 版并列，都属国产化交付方案。
+`src/websocket/docker/Dockerfile.kylin` 是**银河麒麟**版本，基于「银河麒麟高级服务器操作系统 V10 SP3」，目标架构 **aarch64**（鲲鹏 / 飞腾）。是当前唯一的国产化交付方案（openEuler 版已移除）。
 
-### 与 openEuler 版的差异
+### 与 Ubuntu 版的差异
 
-| 项 | openEuler 版 | 银河麒麟版 |
+| 项 | Ubuntu 版 | 银河麒麟版 |
 |---|---|---|
-| 基础镜像 | `openeuler/openeuler:24.03-lts`（公开） | **需自建**（见下），或用贵方授权的 SWR 镜像 |
-| 发行版版本 | 24.03-LTS | V10 SP3 |
-| glibc | 2.38 | **2.28** |
-| gcc / libstdc++ | 12.3.1 → `GLIBCXX_3.4.30` | **7.3.0 → `GLIBCXX_3.4.24`** |
+| 基础镜像 | `ubuntu:26.04`（公开） | **需自建**（见下），或用贵方授权的 SWR 镜像 |
+| 发行版版本 | 26.04 | V10 SP3 |
+| glibc | 2.39 | **2.28** |
+| gcc / libstdc++ | 13.3 → `GLIBCXX_3.4.32` | **7.3.0 → `GLIBCXX_3.4.24`** |
 | OpenSSL | 自编 3.6.1（`libssl.so.3`） | **发行版 1.1.1f（`libssl.so.1.1`）** |
 | Dockerfile 阶段 | base / builder / runtime | **base / runtime**（无需 builder） |
-| 运行时闭包 | 69 包 | **42 包** |
+| 运行时闭包 | — | **42 包** |
 
 ### 基础镜像为什么得自建
 
@@ -291,7 +184,7 @@ https://update.cs2c.com.cn/NS/V10/V10SP3/os/adv/lic/{base,updates}/<arch>/
 
 （`base` / `updates` 分别是基础与增量更新通道；架构有 `aarch64` / `x86_64` / `loongarch64`。）
 
-所以 `src/websocket/docker/build-kylin-base.sh` 用「引导容器 + `dnf --installroot`」把麒麟的包装进一个空目录，`docker import` 成基础镜像。引导容器只是用来跑 dnf（默认用公开的 `openeuler/openeuler:24.03-lts`）—— 因为 `--installroot` 与引导容器自身文件系统隔离，装进 rootfs 的仍然是麒麟自己的 glibc 2.28。
+所以 `src/websocket/docker/build-kylin-base.sh` 用「引导容器 + `dnf --installroot`」把麒麟的包装进一个空目录，`docker import` 成基础镜像。引导容器只是用来跑 dnf（默认用公开的 `openeuler/openeuler:20.03-lts` —— 选它是因为它的 rpm 4.15.1 用 bdb 后端，与麒麟一致，详见下方坑 6）—— 因为 `--installroot` 与引导容器自身文件系统隔离，装进 rootfs 的仍然是麒麟自己的 glibc 2.28。
 
 ```bash
 ARCH=aarch64 ./src/websocket/docker/build-kylin-base.sh
@@ -459,7 +352,7 @@ install 失败也回退到 `gpgcheck=0` 重试。
 
 ### 麒麟版不用自编 OpenSSL 的原因
 
-openEuler 版的做法是「二进制链系统 OpenSSL 3.0.x（`libssl.so.3`）→ 运行期用自编 3.6.1 覆盖同 SONAME 的库」。这招在麒麟上**不成立** —— 麒麟自带 OpenSSL 1.1.1f，SONAME 是 `libssl.so.1.1`，与 `libssl.so.3` 是两套不同的 ABI，覆盖后没有任何东西会用到它。
+Ubuntu 版的做法是「二进制链系统 OpenSSL 3.0.x（`libssl.so.3`）→ 运行期用自编 3.6.1 覆盖同 SONAME 的库」。这招在麒麟上**不成立** —— 麒麟自带 OpenSSL 1.1.1f，SONAME 是 `libssl.so.1.1`，与 `libssl.so.3` 是两套不同的 ABI，覆盖后没有任何东西会用到它。
 
 所以麒麟版直接用发行版的 `openssl-libs 1.1.1f`（麒麟持续维护、已打 p37 补丁），二进制在麒麟内编译时链的就是 `libssl.so.1.1`，运行期自然对上。好处是**不需要 builder 阶段**，Dockerfile 简化为两阶段。
 
@@ -467,7 +360,7 @@ TLS 由 websocketpp 0.8.2 提供，只用到 `SSL_set_tlsext_host_name`（OpenSS
 
 ### 麒麟版的 ABI 约束
 
-麒麟是 gcc 7.3.0 / glibc 2.28，比 openEuler 低一档，断言上限随之收紧：
+麒麟是 gcc 7.3.0 / glibc 2.28，比 Ubuntu 版低得多，断言上限随之收紧：
 
 ```
 check_le "$MAXG" "2.28"  "GLIBC_"
@@ -479,6 +372,52 @@ check_le "$MAXX" "3.4.24" "GLIBCXX_"
 项目本身只用 C++14（`CMAKE_CXX_STANDARD 14`），全仓库无 `std::filesystem` / `std::optional` / `std::string_view` / `if constexpr` 等 GCC 8+ 特性 —— gcc 7.3.0 可正常编译。
 
 > 已知短板：镜像里没有 Python、CI 也没挂载模型，所以 `test-image-e2e` 目前是空跑（服务端启动即退出，脚本用 `|| true` 吞掉了失败），检测不到运行时回归。真正的兜底是 `test-image` 里的 `--help` 冒烟测试（exec 时会解析整个 `DT_NEEDED` 闭包）和上面的工具链断言。
+
+### CI 里推送 GHCR 的权限要求（踩过坑）
+
+国产化的 build job 必须显式声明：
+
+```yaml
+permissions:
+  contents: read
+  packages: write
+```
+
+**否则** `GITHUB_TOKEN` 无权推送 GHCR，报错是：
+
+```
+denied: installation not allowed to Write organization package
+```
+
+这不是构建问题，而是令牌权限问题。Ubuntu 的 `build-image` job 一直有这段声明，新增国产 job 时漏掉就会踩。
+
+### 交付不依赖 registry
+
+国产化的 build / test job 已经做到**完全不依赖 GHCR**：
+
+| 环节 | 做法 |
+|---|---|
+| 构建 | 原生 `docker build`（不用 buildx —— 国产化只做 arm64，且 buildx 的 `docker-container` driver 对 `--load` 的支持各版本不一致） |
+| 离线交付 | `docker save \| gzip` → 产物作为 **CI artifact** 上传，**无条件执行** |
+| 冒烟测试 | test job 下载 artifact → `docker load` → 基于本地镜像测试 |
+| 推送 GHCR | 独立步骤 + `continue-on-error: true`，**失败不阻断 job** |
+
+这样设计的理由：
+
+1. 信创交付的**核心产物就是离线 tar 包**，它不该被 registry 的可用性绑架。
+2. 推送失败不该连累构建与验证 —— 之前 `docker/build-push-action` 把 build 和 push 绑在一起，
+   一推失败整个 job 就红，后面的离线 tar 导出根本不会执行。
+3. 测的就是**最终交付给客户的那份产物**，而不是从 registry 重新拉的另一个副本。
+
+顺带的收益：PR 场景现在也会完整构建并验证国产化镜像（以前 `push: false` 等于跳过构建）。
+
+若推送持续失败，通常是仓库/组织的 package 权限没配好，可在组织
+**Settings → Packages → Package settings** 里把该 package 关联到本仓库，
+或改用 PAT（`packages: write` 权限）作为 `secrets` 传入。
+
+### 龙芯 LoongArch64 尚未支持
+
+如果目标 CPU 包含龙芯，本方案不适用，阻塞点有四个：Microsoft 不提供 LoongArch64 的 ONNX Runtime 预编译二进制；仓库里的 ffmpeg 只有 linux64/linuxarm64；Dockerfile 的 OpenSSL Configure 目标只映射了 x86_64/aarch64；CI 没有 LoongArch runner（只能 QEMU 模拟，编 ORT 极慢）。
 
 ## 架构详解
 

@@ -7,13 +7,13 @@
 #   - OpenSSL 1.1.1f（SONAME libssl.so.1.1）
 # 目标架构：aarch64（鲲鹏 / 飞腾）；x86_64（海光 / 兆芯）同样适用。
 #
-# 与 Dockerfile.openeuler 的关键差异：
-#   1. 基础镜像不是公开的 openeuler/openeuler —— 麒麟容器镜像在 Docker Hub 上
+# 与 Dockerfile（Ubuntu 版）的关键差异：
+#   1. 基础镜像不是公开镜像 —— 麒麟容器镜像在 Docker Hub 上
 #      返回 403（受限访问，需华为云账号），所以用 build-kylin-base.sh 从麒麟
 #      官方 yum 源自建 rootfs 产出基础镜像，通过 BASE_IMAGE 传入。
 #   2. **不使用自定义编译的 OpenSSL 3.6.1**。麒麟自带 OpenSSL 1.1.1f，SONAME
 #      是 libssl.so.1.1，与 OpenSSL 3.x 的 libssl.so.3 完全不同 —— 照搬
-#      openEuler 那套「拷贝 libssl.so.3 覆盖系统库」的做法在这里不成立。
+#      Ubuntu 那套「拷贝 libssl.so.3 覆盖系统库」的做法在这里不成立。
 #      改为直接用发行版的 openssl-libs 1.1.1f（麒麟持续维护、已打 p37 补丁），
 #      二进制在麒麟内编译时链的就是 libssl.so.1.1，运行期自然对上。
 #      → 好处：不需要 builder 阶段，Dockerfile 简化为 base + runtime 两阶段。
@@ -132,7 +132,7 @@ WORKDIR /workspace
 #
 # NOTE: 刻意**不装** ffmpeg / openblas —— 二者都没被二进制链接
 #   （ENABLE_FFMPEG 默认 OFF；ORT 与 EXTRA_LIBS 均不含 BLAS），
-#   而它们会拖进大量无关依赖（ffmpeg 在 openEuler 上会拖进 357 个含图形栈的包，
+#   而它们会拖进大量无关依赖（麒麟的 ffmpeg 会拖进含图形栈的大量包，
 #   openblas 会反向依赖 openblas-devel）。实测本镜像的运行时闭包仅 42 个包。
 #
 # NOTE: 刻意**不装** diffutils —— 本文件的所有比对都用 sha256sum（coreutils）。
