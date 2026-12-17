@@ -481,7 +481,11 @@ EOF
       chroot /out "$LDCONFIG_REL" >&2
 
       echo "==> 覆盖后的 glibc / OpenSSL（chroot 内实测）" >&2
-      chroot /out /usr/bin/ldd --version 2>&1 | head -1 >&2
+      # 注意：**不要**用 `| head -1` —— 本脚本是 `set -euo pipefail`，
+      # ldd --version 输出多行，head 读一行就关管道，ldd 收到 SIGPIPE（141），
+      # pipefail 会判定整条管道失败并中止脚本（CI 上实测挂了）。
+      # sed 会读完全部输入，不会触发 SIGPIPE。
+      chroot /out /usr/bin/ldd --version 2>&1 | sed -n 1p >&2
       ls -l /out/usr/lib64/libssl.so.3* /out/usr/lib64/libcrypto.so.3* >&2
     fi
 
@@ -651,7 +655,7 @@ if [ "$PACKAGE_SET" = "runtime" ]; then
     echo "--- /etc/os-release ---"
     cat /etc/os-release
     echo "--- glibc 版本（应为 2.43）---"
-    ldd --version | head -1
+    ldd --version | sed -n 1p
     echo "--- OpenSSL 3 共享库 ---"
     ls -l /usr/lib64/libssl.so.3* /usr/lib64/libcrypto.so.3*
     if [ -e /usr/lib64/libssl.so.1.1 ] || [ -e /usr/lib64/libcrypto.so.1.1 ]; then
@@ -696,7 +700,7 @@ else
       exit 1
     fi
     echo "--- glibc 版本 ---"
-    ldd --version | head -1
+    ldd --version | sed -n 1p
     echo "--- /bin/bash 可用性 ---"
     /bin/bash -c "echo bash ok"
     echo "--- 官方 repo 文件与 GPG key ---"

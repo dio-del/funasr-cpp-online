@@ -428,6 +428,32 @@ Fedora 的 `libssl.so.3` 只要求 `GLIBC_2.17` 符号（`readelf -V` 实测）�
 所以它在麒麟 glibc 2.28 的 builder 里也能正常链接与 `ldd`（`ldd` 时要给
 `LD_LIBRARY_PATH=/opt/ssl3/usr/lib64`，因为麒麟自己的 `/usr/lib64` 里没有它）。
 
+**OpenSSL 头文件必须自己加 `-I`**：项目的
+`src/websocket/bin/CMakeLists.txt` 只在 `if(WIN32)` 分支里写了
+`include_directories(${OPENSSL_ROOT_DIR}//include)` /
+`link_directories(${OPENSSL_ROOT_DIR}/lib)`，Linux 上并没有把
+`OPENSSL_INCLUDE_DIR` 加进 include 路径 —— 以前能编过是因为装了麒麟的
+`openssl-devel`（头文件在 `/usr/include`），现在为了链 `libssl.so.3` 故意不装它。
+所以 CI 的 `CMAKE_CXX_FLAGS` 里带了
+`-I /opt/ssl3/usr/include -L/opt/ssl3/usr/lib64 -Wl,-rpath-link,/opt/ssl3/usr/lib64`。
+
+### `set -o pipefail` 下的 `| head -N` 会 SIGPIPE（踩过，退出码 141）
+
+容器脚本是 `bash -euxo pipefail -c '...'`。写
+`chroot /out /usr/bin/ldd --version 2>&1 | head -1` 会挂：
+
+```
+ldd (GNU libc) 2.43
+Error: Process completed with exit code 141.
+```
+
+`ldd --version` 输出多行，`head -1` 读一行就关管道 → ldd 收到 SIGPIPE（141）→
+`pipefail` 把整条管道判为失败 → `set -e` 中止脚本。
+**修法**：改用 `sed -n 1p`（sed 会读完整个输入，不会提前关管道）。
+同理 CI 编译步骤里的 `ldd "$BIN" | head -20` 也改成了 `sed -n 1,20p`。
+（在 `/bin/sh -c` 或没有 `pipefail` 的 `set -eu` 脚本里，`| head -1` 是安全的 ——
+返回值看最后一个命令。差别就在 `pipefail`。）
+
 TLS 由 websocketpp 0.8.2 提供，只用到 `SSL_set_tlsext_host_name`（OpenSSL 1.0.2+ 就有）。
 
 ### 麒麟版的 ABI 约束

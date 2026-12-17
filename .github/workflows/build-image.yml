@@ -790,6 +790,15 @@ jobs:
               # 首次构建就因此挂在 "Check for working CXX compiler: broken"。
               # 构建路径里并没有 -Werror（只有 third_party 的 ci.cmake 与 Fuzzer
               # 测试用，都不参与构建），所以这些 -Wno-error=* 纯属防御性，去掉无影响。
+              # 注意 CMAKE_CXX_FLAGS 里必须自己带上 OpenSSL 的 -I 与 -L：
+              # 项目的 src/websocket/bin/CMakeLists.txt 只在 `if(WIN32)` 分支里
+              # 写了 include_directories(${OPENSSL_ROOT_DIR}//include) /
+              # link_directories(${OPENSSL_ROOT_DIR}/lib)，Linux 上并没有把
+              # OPENSSL_INCLUDE_DIR 加进 include 路径 —— 以前能编过是因为装了
+              # 麒麟的 openssl-devel（头文件在 /usr/include）；这次为了链
+              # libssl.so.3 故意没装它，所以头文件得从 /opt/ssl3 显式给出。
+              # -L + -Wl,-rpath-link 让 ld 能解析 libssl.so.3 -> libcrypto.so.3
+              # 的传递依赖（只影响链接期，不会把 /opt/ssl3 写进 ELF 的 rpath）。
               cmake -S src/websocket -B build \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DENABLE_PORTAUDIO=OFF \
@@ -798,7 +807,7 @@ jobs:
                 -DOPENSSL_INCLUDE_DIR=/opt/ssl3/usr/include \
                 -DOPENSSL_SSL_LIBRARY=/opt/ssl3/usr/lib64/libssl.so \
                 -DOPENSSL_CRYPTO_LIBRARY=/opt/ssl3/usr/lib64/libcrypto.so \
-                -DCMAKE_CXX_FLAGS="-Wno-error -Wno-error=unused-but-set-variable -Wno-error=deprecated-declarations -I /src/onnxruntime-linux-aarch64-1.17.1/include"
+                -DCMAKE_CXX_FLAGS="-Wno-error -Wno-error=unused-but-set-variable -Wno-error=deprecated-declarations -I /src/onnxruntime-linux-aarch64-1.17.1/include -I /opt/ssl3/usr/include -L/opt/ssl3/usr/lib64 -Wl,-rpath-link,/opt/ssl3/usr/lib64"
               cmake --build build --parallel "$(nproc)"
 
               # --- ABI 上限断言 ---
@@ -841,7 +850,10 @@ jobs:
               echo "=== ldd ==="
               LD_LIBRARY_PATH=/opt/ssl3/usr/lib64 \
                 ldd "$BIN" | grep "not found" && { echo "::error::unresolved shared libraries"; exit 1; } || true
-              LD_LIBRARY_PATH=/opt/ssl3/usr/lib64 ldd "$BIN" | head -20
+              # 同样不能用 `| head -20`：本步骤是 bash -euxo pipefail，
+              # ldd 输出行数 > 20 时 head 提前关管道 → ldd SIGPIPE(141) →
+              # pipefail 判定失败、步骤挂掉。sed 会走完全部输入。
+              LD_LIBRARY_PATH=/opt/ssl3/usr/lib64 ldd "$BIN" | sed -n 1,20p
             '
 
       - name: Stage binary and shared libraries
