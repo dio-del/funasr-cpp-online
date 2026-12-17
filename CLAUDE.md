@@ -374,6 +374,35 @@ fi
 （实测 RPM requires），都随 `dnf install tar` 自动带入 rootfs —— 不需要网络，
 也不依赖引导镜像里有什么。`-C / .` 是因为 chroot 后 `/` 就是 `/out`。
 
+**10. dnf 命令名是 `makecache`，不是 `makcache`（拼写错误会直接 exit 1）。**
+实测麒麟 `python3-dnf-4.2.23` 里有 `dnf/cli/commands/makecache.py`：
+
+```python
+class MakeCacheCommand(commands.Command):
+    aliases = ('makecache', 'mc')
+```
+
+写成 `dnf makcache` 会被当成未知命令：
+```
+No such command: makcache. Please use /usr/bin/dnf --help
+It could be a DNF plugin command, try: "dnf install 'dnf-command(makcache)'"
+→ Error: Process completed with exit code 1.
+```
+（提示里的 `dnf-command(makcache)` 只是把拼错的名字原样回显，不是说真有这么个包。）
+
+**处理**：干脆**去掉这个预检**，不依赖它 —— 因为
+1. `makecache` 只拉元数据、**不校验包签名**，本来就发现不了签名问题；
+2. 多一层预检 = 多一个失败模式，而且一旦"假失败"还会把 `gpgcheck=1` 白白降级成 `gpgcheck=0`；
+3. 真正的兜底是 **install 级回退**（`dnf install ... || { 换自建源; 重试 }`），它同时覆盖
+   签名失败和元数据拉不下来两种情况。
+
+现在 base 阶段只做「选源 + `dnf clean all`」，不做 makecache。
+
+> **`Dockerfile.kylin` 的 runtime 阶段也必须有 install 级回退**：`alsa-lib` 是
+> build-kylin-base.sh **没装**的包，runtime 的 `dnf install` 会真正下载并做
+> gpgcheck=1 签名校验 —— 官方源一出问题就会硬失败。另外 base 阶段的 `ARG` 不跨
+> stage 继承，回退里要用的 `KY_REPO_ROOT` 必须在 runtime 阶段重新声明。
+
 **9. 容器脚本里绝不能出现未转义的单引号（`bash -n` 查不出来）。**
 容器脚本被外层 `bash -euxo pipefail -c '...'` 的单引号包裹，脚本内部出现未转义的
 `'` 会让外层引号**提前闭合**，之后的文本被外层 shell 当命令解析。实测表现极具迷惑性：

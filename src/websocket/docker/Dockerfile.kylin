@@ -103,19 +103,12 @@ RUN set -eu; \
     if ls /etc/yum.repos.d/kylin_*.repo >/dev/null 2>&1; then \
       echo "==> 使用麒麟官方源（gpgcheck=1，官方公钥已内置）"; \
       cat /etc/yum.repos.d/kylin_*.repo; \
-      if ! { dnf clean all && dnf makcache; }; then \
-        echo "==> 官方源元数据拉取失败，回退到自建源（gpgcheck=0）"; \
-        write_fallback; \
-        dnf clean all; \
-        dnf makcache; \
-      fi; \
     else \
       echo "==> 镜像内无麒麟官方 repo 文件，使用自建源（gpgcheck=0）"; \
       write_fallback; \
       cat /etc/yum.repos.d/kylin.repo; \
-      dnf clean all; \
-      dnf makcache; \
-    fi
+    fi; \
+    dnf clean all
 
 # ============================================================
 # runtime -- 最终发布镜像，不含编译工具链
@@ -123,6 +116,8 @@ RUN set -eu; \
 FROM base AS runtime
 
 ARG TARGETARCH
+# 回退自建源时要用；base 阶段的 ARG 不会跨 stage 继承，必须重新声明。
+ARG KY_REPO_ROOT=https://update.cs2c.com.cn/NS/V10/V10SP3/os/adv/lic
 WORKDIR /workspace
 
 # 运行时包（不含编译器）：
@@ -147,14 +142,41 @@ WORKDIR /workspace
 # NOTE: 不编译自定义 OpenSSL 3.6.1 —— 麒麟自带 1.1.1f（libssl.so.1.1），
 #       与 OpenSSL 3.x 的 libssl.so.3 是不同的 SONAME，覆盖策略不成立。
 #       二进制在麒麟内编译时链的就是 libssl.so.1.1，运行期自然对上。
-RUN dnf install -y --setopt=install_weak_deps=False \
-      ca-certificates \
-      libstdc++ \
-      libgcc \
-      openssl-libs \
-      alsa-lib \
-    && dnf clean all \
-    && rm -rf /var/cache/dnf
+# 其中 alsa-lib **基础镜像里没有**（build-kylin-base.sh 没装它），所以这一步会
+# 真正下载并做 GPG 签名校验 —— 官方源是 gpgcheck=1，签名或元数据出问题就会硬失败。
+# 因此这里和 CI 的编译步骤一样兜一层回退：官方源失败就改用自建源（gpgcheck=0）重试。
+RUN set -eu; \
+    PKGS="ca-certificates libstdc++ libgcc openssl-libs alsa-lib"; \
+    if ! dnf install -y --setopt=install_weak_deps=False $PKGS; then \
+      echo "==> 官方源（gpgcheck=1）安装失败，回退到自建源（gpgcheck=0）重试"; \
+      case "$(uname -m)" in \
+        aarch64) KYARCH=aarch64 ;; \
+        x86_64)  KYARCH=x86_64 ;; \
+        *)       KYARCH="$(uname -m)" ;; \
+      esac; \
+      rm -f /etc/yum.repos.d/*.repo; \
+      { \
+        echo "[kylin-base]"; \
+        echo "name=Kylin V10 SP3 - base"; \
+        echo "baseurl=${KY_REPO_ROOT}/base/${KYARCH}/"; \
+        echo "enabled=1"; \
+        echo "gpgcheck=0"; \
+        echo "priority=5"; \
+        echo "skip_if_unavailable=1"; \
+        echo; \
+        echo "[kylin-updates]"; \
+        echo "name=Kylin V10 SP3 - updates"; \
+        echo "baseurl=${KY_REPO_ROOT}/updates/${KYARCH}/"; \
+        echo "enabled=1"; \
+        echo "gpgcheck=0"; \
+        echo "priority=5"; \
+        echo "skip_if_unavailable=1"; \
+      } > /etc/yum.repos.d/kylin.repo; \
+      dnf clean all; \
+      dnf install -y --setopt=install_weak_deps=False $PKGS; \
+    fi; \
+    dnf clean all; \
+    rm -rf /var/cache/dnf
 
 # 断言运行时依赖确实就位，且没有把开发包/编译器拖进来。
 RUN set -eu; \

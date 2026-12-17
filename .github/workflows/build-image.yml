@@ -933,7 +933,7 @@ jobs:
               # 基础镜像里已经带了麒麟官方 repo 文件（kylin-repos 包提供，
               # aarch64 上叫 kylin_aarch64.repo，gpgcheck=1）和官方 GPG 公钥
               # （kylin-gpg-keys 包提供）—— 直接用官方的，构建全程带签名校验。
-              # 官方文件缺失 / 元数据拉取失败时才回退到自建源（gpgcheck=0）。
+              # 官方文件缺失、或 install 失败时才回退到自建源（gpgcheck=0）。
               KY_REPO_ROOT=https://update.cs2c.com.cn/NS/V10/V10SP3/os/adv/lic
               case "$(uname -m)" in
                 aarch64) KYARCH=aarch64 ;;
@@ -954,22 +954,23 @@ jobs:
                   echo "enabled=1"; echo "gpgcheck=0"
                 } > /etc/yum.repos.d/kylin.repo
               }
+              # 这里**不做** `dnf makecache` 预检：
+              #   * 麒麟 dnf 4.2.23 的命令是 `makecache`（别名 `mc`），不是
+              #     `makcache` —— 拼错会报 "No such command: makcache" 直接失败；
+              #   * 就算拼对，makecache 只拉元数据、**不校验包签名**，本来就
+              #     发现不了签名问题，预检价值很低；
+              #   * 多一层预检 = 多一个失败模式，而且它一旦"假失败"还会把
+              #     gpgcheck=1 白白降级成 gpgcheck=0。
+              # 真正的兜底在下面的 install 级回退。
               if ls /etc/yum.repos.d/kylin_*.repo >/dev/null 2>&1; then
                 echo "==> 使用麒麟官方源（gpgcheck=1，官方公钥已内置）"
                 cat /etc/yum.repos.d/kylin_*.repo
-                if ! { dnf clean all && dnf makcache; }; then
-                  echo "==> 官方源元数据拉取失败，回退到自建源（gpgcheck=0）"
-                  write_kylin_repo
-                  dnf clean all
-                  dnf makcache
-                fi
               else
                 echo "==> 镜像内无麒麟官方 repo 文件，使用自建源（gpgcheck=0）"
                 write_kylin_repo
                 cat /etc/yum.repos.d/kylin.repo
-                dnf clean all
-                dnf makcache
               fi
+              dnf clean all
 
               # --- 编译依赖 ---
               # openssl-devel 是**必需**的：src/websocket/CMakeLists.txt 里有
@@ -981,8 +982,8 @@ jobs:
               # 就是它，运行期由 openssl-libs 1.1.1f 提供 —— SONAME 自然对上。
               # 注意：这里的包**基础镜像里没有**，会真正下载并做签名校验。
               # 官方源是 gpgcheck=1，若个别包的签名与镜像内置公钥对不上，
-              # 上面 makcache 阶段是发现不了的（makcache 不校验包签名），
-              # 会在 install 时硬失败 —— 所以这里必须再兜一层回退。
+              # 或者官方元数据拉不下来，install 就会硬失败 —— 所以这里
+              # 必须兜一层回退（改用自建源 gpgcheck=0 重试）。
               dnf install -y --setopt=install_weak_deps=False \
                 gcc gcc-c++ make cmake perl tar gzip git which file \
                 openssl-devel || {
