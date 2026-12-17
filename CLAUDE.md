@@ -358,6 +358,46 @@ installed`（exit 5），后续在镜像里 `dnf install` 也会把已装的包�
 > 注意 sed 正则要写成 `[[:space:]]\+`（至少一个空白）—— 否则 `%_dbpath_rebuild`
 > 那一行也会被 `^%_dbpath` 误匹配。
 
+**8. 引导镜像 openEuler 20.03 里没有 `tar`（24.03 有，20.03 没有）。**
+换成 20.03（为了 bdb）后，打包 rootfs 直接报 `tar: command not found`（exit 127）。
+20.03 是唯一 rpmdb 后端兼容的引导镜像，不能换回去 —— 所以改成**不依赖引导镜像自带 tar**：
+
+```
+if command -v tar >/dev/null 2>&1; then
+  cd /out && tar --numeric-owner --owner=0 --group=0 -cf - .      # 引导容器自带
+else
+  chroot /out /usr/bin/tar --numeric-owner --owner=0 --group=0 -cf - -C / .
+fi
+```
+
+麒麟 `tar` 1.32 装在 `/usr/bin/tar`，依赖只有 `libacl.so.1` + `libc.so.6(GLIBC_2.28)`
+（实测 RPM requires），都随 `dnf install tar` 自动带入 rootfs —— 不需要网络，
+也不依赖引导镜像里有什么。`-C / .` 是因为 chroot 后 `/` 就是 `/out`。
+
+**9. 容器脚本里绝不能出现未转义的单引号（`bash -n` 查不出来）。**
+容器脚本被外层 `bash -euxo pipefail -c '...'` 的单引号包裹，脚本内部出现未转义的
+`'` 会让外层引号**提前闭合**，之后的文本被外层 shell 当命令解析。实测表现极具迷惑性：
+
+```
+qbad.sh: line 6: /var: Is a directory
+bash: line 2: $1: unbound variable
+qbad.sh: line 6: %{_var}: command not found
+→ 退出码 127
+```
+
+`sed 's|%{_var}|/var|g'` 里的 `|` 被当成管道，`s` / `%{_var}` / `/var` / `g` 各自成了命令；
+同时 docker run 收到的脚本参数被拼接破坏，容器脚本连 `$1` 都拿不到。
+
+**正确写法**：容器脚本内一律用**双引号**（`sed -n "s/...//p"`、`printf "%s"`），
+需要字面单引号时写 `'\''`。注意双引号对 `sed` 表达式是安全的 ——
+`\+`、`%{_var}`、`|` 在双引号里都没有特殊含义。
+
+> 这个坑真的踩过：一次改动把 `sed -n "s/...//p"` 写成了单引号版本，
+> `bash -n` 照样通过、mock 端到端也照样通过（因为 mock 从 `$1` 取到的脚本
+> 已经是外层解析后的结果，单引号早被剥离）—— 只有真实 CI 才会炸。
+> 所以现在有 `src/websocket/docker/check-container-script.py` 做这两类静态审计
+> （单引号转义 + stdout 纯净度），改完容器脚本**必须**跑一遍。
+
 **7. `gpgcheck=1` 的回退必须覆盖到 `install`，不能只覆盖 `makcache`。**
 `dnf makcache` 只拉元数据、**不校验包签名**，所以它成功不代表签名能过。
 CI 编译步骤装的是 `gcc` / `openssl-devel` 等**基础镜像里没有**的包，会真正下载并校验签名 ——

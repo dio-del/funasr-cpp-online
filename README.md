@@ -326,6 +326,10 @@ docker build -f src/websocket/docker/Dockerfile.kylin \
 > 实测 openEuler 24.03 是 sqlite、22.03 是 ndb，都不兼容；所以脚本默认用
 > **openEuler 20.03-LTS**（rpm 4.15.1 + bdb，与麒麟同源同格式），并在容器内做前置
 > 校验 + 导入前断言，后端不对会立刻失败并提示换引导镜像。
+>
+> 另外 openEuler 20.03 这个最小镜像里**没有 `tar`**，所以打包 rootfs 时脚本会
+> 自动改用 `chroot` 让 rootfs 内**麒麟自己的** `/usr/bin/tar` 来打（它的依赖
+> `libacl` + `glibc 2.28` 都随 `dnf install tar` 带入），不依赖引导镜像的内容。
 
 
 > **关于签名校验**：成品镜像内置麒麟官方 repo 文件（`ks10-adv-os` /

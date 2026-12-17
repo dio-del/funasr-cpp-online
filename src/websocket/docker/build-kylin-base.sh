@@ -41,9 +41,9 @@
 # 后续在镜像里 `dnf install` 也会把已装的包当成没装。
 #
 # 实测各 openEuler 版本的 rpm 后端（读各自 RPM 的 macros）：
-#     openEuler 20.03-LTS  rpm 4.15.1   %_db_backend bdb     可用
-#     openEuler 22.03-LTS  rpm 4.17.0   %_db_backend ndb     不可用
-#     openEuler 24.03-LTS  rpm 4.19.x   sqlite（已移除 bdb） 不可用
+#     openEuler 20.03-LTS  rpm 4.15.1   %_db_backend bdb     ✅ 可用
+#     openEuler 22.03-LTS  rpm 4.17.0   %_db_backend ndb     ❌
+#     openEuler 24.03-LTS  rpm 4.19.x   sqlite（已移除 bdb） ❌
 #
 # 所以默认引导镜像用 openEuler 20.03-LTS 系列，并在容器内做前置校验 ——
 # 后端不对就立刻失败并给出可操作的提示，而不是产出一个坏镜像再在事后迷路。
@@ -137,7 +137,7 @@ docker run --rm \
     #
     # 麒麟 rpm 4.15.1 期望 %_db_backend=bdb + %_dbpath=/var/lib/rpm。
     # 引导容器的 rpm 决定 rootfs 里 rpmdb 的格式与路径 —— 后端不对的话，
-    # 产出的 rootfs 麒麟自己的 rpm 读不出来（rpm -q 全部报未安装）。
+    # 产出的 rootfs 麒麟自己的 rpm 读不出来（`rpm -q` 全部报未安装）。
     # 在这里立刻失败，比导出一个坏镜像再在事后校验里迷路要好。
     # ---------------------------------------------------------------------
     BE="$(rpm --eval "%{_db_backend}" 2>/dev/null || true)"
@@ -167,7 +167,6 @@ docker run --rm \
     # 这样无论 dnf 读哪个目录都只存在一份 kylin-base 定义，不会出现
     # "Repository already defined" 的冲突。
     # ---------------------------------------------------------------------
-    mkdir -p /etc/yum.repos.d
     rm -f /etc/yum.repos.d/*.repo
     mkdir -p /out/etc/yum.repos.d
     rm -f /out/etc/yum.repos.d/*.repo
@@ -340,9 +339,31 @@ EOF
     rpm --root=/out -qa | sort | grep -E "^(glibc|gcc|libstdc|openssl-libs|kylin-release|kylin-gpg-keys|kylin-repos|bash|coreutils|rpm|dnf)-" >&2 || true
 
     # --- 把 rootfs 打成 tar 流输出 ---
+    #
+    # 引导镜像 openEuler 20.03 是最小镜像，**没有 tar**（24.03 有，20.03 没有），
+    # 而 20.03 又是唯一 rpmdb 后端与麒麟兼容的引导镜像，不能换。
+    # 所以这里不依赖引导镜像自带 tar：优先用它的；没有就 chroot 进 rootfs，
+    # 让**麒麟自己的** tar（我们显式装进 rootfs 的 /usr/bin/tar）来打包 ——
+    # 它的依赖（libacl.so.1 + libc.so.6 GLIBC_2.28）随 dnf install tar 自动带入，
+    # 不需要网络，也不依赖引导镜像里有什么。
     echo "==> 输出 rootfs tar 流" >&2
-    cd /out
-    tar --numeric-owner --owner=0 --group=0 -cf - .
+    if command -v tar >/dev/null 2>&1; then
+      echo "    使用引导容器自带的 tar" >&2
+      cd /out
+      tar --numeric-owner --owner=0 --group=0 -cf - .
+    else
+      echo "    引导容器没有 tar，改用 rootfs 内麒麟自带的 tar（chroot 执行）" >&2
+      if [ ! -x /out/usr/bin/tar ]; then
+        echo "错误: rootfs 里没有可执行的 /usr/bin/tar，无法打包" >&2
+        exit 1
+      fi
+      if ! command -v chroot >/dev/null 2>&1; then
+        echo "错误: 引导容器既没有 tar 也没有 chroot，无法打包" >&2
+        exit 1
+      fi
+      # chroot 后 / 就是 /out；-C / . 表示打包 chroot 内的全部内容。
+      chroot /out /usr/bin/tar --numeric-owner --owner=0 --group=0 -cf - -C / .
+    fi
   ' _ "$REPO_ROOT" "$ARCH" "$RELEASEVER" \
   > "$TARTMP"
 
@@ -395,7 +416,7 @@ docker run --rm "$IMAGE" /bin/sh -c '
 '
 
 echo
-echo "完成。基础镜像：$IMAGE"
+echo "✅ 完成。基础镜像：$IMAGE"
 echo "   下一步可以构建应用镜像："
 echo "     docker build -f src/websocket/docker/Dockerfile.kylin \\"
 echo "       --build-arg BASE_IMAGE=$IMAGE \\"
