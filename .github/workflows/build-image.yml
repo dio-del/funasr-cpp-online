@@ -599,20 +599,44 @@ jobs:
         #   glibc 2.43-2.fc44、glibc-common 2.43-2.fc44、
         #   openssl-libs 3.5.5-1.fc44（Fedora 43 是 3.5.1 差一点，45 是 4.0.3 太新）
         # 用阿里云镜像（国内信创环境可达）。
+        #
+        # 注意：这里**不再下载 openssl-devel**。编译阶段不用 Fedora 的
+        # 预编译库（它是按 glibc 2.4x 编的，麒麟 builder 只有 glibc 2.28，
+        # 链接时缺 GLIBC_2.34 / 2.38 符号），改成在 builder 里从源码编译同版本
+        # 的 OpenSSL 3.5.5（见「Compile inside the Kylin builder image」）。
+        # openssl-libs 仍要下载 —— 交付的运行镜像里用的就是它。
         run: |
           set -euo pipefail
           mkdir -p fedora-rpms
           for p in \
             "g/glibc-2.43-2.fc44.aarch64.rpm" \
             "g/glibc-common-2.43-2.fc44.aarch64.rpm" \
-            "o/openssl-libs-3.5.5-1.fc44.aarch64.rpm" \
-            "o/openssl-devel-3.5.5-1.fc44.aarch64.rpm"
+            "o/openssl-libs-3.5.5-1.fc44.aarch64.rpm"
           do
             f="fedora-rpms/$(basename "$p")"
             curl -fsSL --retry 5 --retry-delay 5 "$FEDORA_RPM_BASE/$p" -o "$f"
             echo "$(sha256sum "$f")"
           done
           ls -la fedora-rpms
+
+      - name: Download OpenSSL 3.5.5 source
+        # 编译阶段要在麒麟 builder 里从源码编一份 OpenSSL 3.5.5：
+        #   * 版本必须与运行镜像的 openssl-libs 一致（3.5.5），这样符号版本
+        #     节点（OPENSSL_3.0.0 / 3.2.0 / 3.3.0 / 3.4.0 / 3.5.0）才对得上；
+        #   * 不能用 Fedora 预编译的 .so —— 它是 glibc 2.4x 编的，麒麟 builder
+        #     是 glibc 2.28，链接时会缺 GLIBC_2.34 / 2.38 符号。
+        # openssl.org 会 301 到 GitHub Releases（CI 上可达）。
+        run: |
+          set -euo pipefail
+          if [ ! -f openssl-3.5.5.tar.gz ]; then
+            curl -fsSL --retry 5 --retry-delay 10 \
+              -o openssl-3.5.5.tar.gz \
+              https://www.openssl.org/source/openssl-3.5.5.tar.gz
+          fi
+          sha256sum openssl-3.5.5.tar.gz
+          # 别写 tar -tzf ... | head -1 —— 本步骤是 set -euo pipefail，
+          # tar 输出上千行，head 读一行就关管道 -> tar SIGPIPE(141) -> 步骤失败。
+          tar -tzf openssl-3.5.5.tar.gz >/dev/null && echo "tarball OK"
 
       - name: Build Kylin base images from official Kylin repos
         # 麒麟的容器镜像不公开（Docker Hub 返回 403），但官方 yum 源是公开的。
@@ -716,9 +740,10 @@ jobs:
 
               # --- 编译依赖 ---
               # 故意**不装**麒麟的 openssl-devel（那是 1.1.1f）：
-              # 运行基座里的 OpenSSL 已经换成 Fedora 44 的 3.5.5，
-              # 二进制必须链 libssl.so.3，所以下面用 fedora-rpms 里的
-              # openssl-libs + openssl-devel 解出 /opt/ssl3 给 CMake 用。
+              # 运行基座里的 openssl-libs 已被换成 Fedora 44 的 3.5.5，
+              # 二进制必须链 libssl.so.3。
+              # perl-Text-Template 是 OpenSSL 的 Configure 脚本必需的
+              # Perl 模块（麒麟 base 源里有 1.53-4.ky10）。
               # src/websocket/CMakeLists.txt 有 find_package(OpenSSL REQUIRED)，
               # 缺了它 cmake configure 直接失败（Ubuntu 那条流水线没显式装
               # libssl-dev，是因为 GitHub 的 ubuntu-24.04 runner 预装了）。
@@ -727,60 +752,43 @@ jobs:
               # 或者官方元数据拉不下来，install 就会硬失败 —— 所以这里
               # 必须兜一层回退（改用自建源 gpgcheck=0 重试）。
               dnf install -y --setopt=install_weak_deps=False \
-                gcc gcc-c++ make cmake perl tar gzip git which file cpio || {
+                gcc gcc-c++ make cmake perl perl-Text-Template tar gzip git \
+                which file || {
                 echo "==> 官方源（gpgcheck=1）安装失败，回退到自建源（gpgcheck=0）重试"
                 write_kylin_repo
                 dnf clean all
                 dnf install -y --setopt=install_weak_deps=False \
-                  gcc gcc-c++ make cmake perl tar gzip git which file cpio
+                  gcc gcc-c++ make cmake perl perl-Text-Template tar gzip git \
+                  which file
               }
 
-              # --- OpenSSL 3.5.5（Fedora 44）头文件 + 库解到 /opt/ssl3 ---
-              # 不用麒麟的 openssl-devel 1.1.1f：运行镜像里的 openssl-libs
-              # 已被覆盖成 3.5.5（libssl.so.3），二进制必须链同一个 SONAME。
-              #
-              # 解包**不用 rpm -i --root**：麒麟 builder 镜像里的 rpm 带 IMA
-              # 事务插件（/usr/lib/rpm/macros 里 %__transaction_ima =
-              # %{__plugindir}/ima.so，内核/容器不支持 security.ima xattr），
-              # 解包时会尝试给每个文件打 IMA 签名然后必然失败：
-              #   error: ima: could not apply signature on '...': Operation not permitted
-              #   error: Plugin ima: hook fsm_file_prepare failed
-              #   error: unpacking of archive failed on file ...: cpio: (error 0x2)
-              # 实测麒麟 rpm 4.15.1 **不支持 --noplugins**（二进制里没该选项）。
-              # 所以改用 rpm2cpio | cpio -id 直接解包 —— 不走 rpm 事务、
-              # 不加载任何插件、也不需要初始化 rpmdb。
-              # （rpm 的 requires 里有 libzstd.so.1，能解 Fedora 的 zstd payload）
-              mkdir -p /opt/ssl3
-              (
-                cd /opt/ssl3
-                rpm2cpio /src/fedora-rpms/openssl-libs-3.5.5-1.fc44.aarch64.rpm \
-                  | cpio -idmu --quiet
-                rpm2cpio /src/fedora-rpms/openssl-devel-3.5.5-1.fc44.aarch64.rpm \
-                  | cpio -idmu --quiet
-              )
-              # Fedora 的库在 usr/lib64，而 CMake 的 FindOpenSSL 默认找
-              # ${OPENSSL_ROOT_DIR}/lib —— 补一个 lib -> lib64 的软链接。
-              ln -sfn lib64 /opt/ssl3/usr/lib
-              ls -l /opt/ssl3/usr/lib64/libssl.so /opt/ssl3/usr/lib64/libssl.so.3
-
-              # --- 让麒麟的老 ld（binutils 2.34）能读 Fedora 的库 ---
-              # Fedora 44 的 libssl.so.3 / libcrypto.so.3 带 `.relr.dyn` 段
-              # （SHT_RELR，压缩相对重定位）。**SHT_RELR 的输入支持是
-              # binutils 2.38 才加的**，麒麟 V10 SP3 只有 binutils 2.34，
-              # 链接时报（CI 实测）：
-              #   /usr/bin/ld: /opt/ssl3/usr/lib64/libcrypto.so: unknown type
-              #                 [0x13] section .relr.dyn
-              #   /usr/bin/ld: ... error adding symbols: file in wrong format
-              # 麒麟源里也没有更新的 ld（binutils 最高 2.34，没有 lld/mold），
-              # 所以把**链接期副本**里的 `.relr.dyn` 段 sh_type 改成
-              # SHT_PROGBITS 并清掉 SHF_ALLOC 标志 —— bfd 就会当普通非分配
-              # 段跳过。动的是 /opt/ssl3 这份副本；运行镜像里仍是 Fedora 的
-              # 原始库，由 Fedora 的 glibc 2.43 正常支持 DT_RELR。
-              # （脚本自带复核：改完再扫一遍，还有 SHT_RELR 就退出 1）
-              python3 /src/src/websocket/docker/patch-elf-relr.py \
-                /opt/ssl3/usr/lib64/libssl.so.3.5.5 \
-                /opt/ssl3/usr/lib64/libcrypto.so.3.5.5
-              readelf -S /opt/ssl3/usr/lib64/libcrypto.so.3.5.5 | grep -i relr
+              # --- 从源码编译 OpenSSL 3.5.5 到 /opt/ssl3 ---
+              # 为什么不用 Fedora 的预编译包（踩过两次）：
+              #   1) 它的 .so 带 .relr.dyn（SHT_RELR）段，麒麟的 binutils 2.34
+              #      不认识 → ld 报 "unknown type [0x13] section .relr.dyn"；
+              #   2) 它是按 glibc 2.4x 编的，麒麟 builder 只有 glibc 2.28，
+              #      链接时缺 GLIBC_2.34 / GLIBC_2.38 符号
+              #      （__isoc23_strtoul@GLIBC_2.38、pthread_join@GLIBC_2.34 ...）。
+              # 所以改成**用麒麟自己的 gcc 7.3 + glibc 2.28 编一份 3.5.5**：
+              # 版本与运行镜像的 openssl-libs 3.5.5 完全相同 → 符号版本节点
+              # （OPENSSL_3.0.0 / 3.2.0 / 3.3.0 / 3.4.0 / 3.5.0）对得上，
+              # 运行期能加载 Fedora 的那份 libssl.so.3。
+              # （这也和 Ubuntu 流水线的做法一致 —— 那边也是从源码编 OpenSSL）
+              cd /tmp
+              tar -xzf /src/openssl-3.5.5.tar.gz
+              cd openssl-3.5.5
+              ./Configure linux-aarch64 \
+                --prefix=/opt/ssl3 \
+                --openssldir=/opt/ssl3/ssl \
+                --libdir=lib \
+                shared no-tests no-docs no-apps
+              make -j"$(nproc)"
+              make install_sw
+              cd /src
+              ls -l /opt/ssl3/lib/libssl.so.3 /opt/ssl3/lib/libcrypto.so.3
+              # 断言产物确实不依赖高版本 glibc（必须能被麒麟的 glibc 2.28 加载）
+              readelf --version-info /opt/ssl3/lib/libcrypto.so.3 \
+                | grep -oE "GLIBC_2[0-9.]+" | sort -uV | tail -1
 
               # --- 让老 CMake 也能认出 OpenSSL 3.x 的版本号 ---
               # 麒麟自带的 cmake 是 3.16.5，它的 FindOpenSSL 只会解析
@@ -792,13 +800,13 @@ jobs:
               # `list(GET ... 0 ...)` 报 "list GET given empty list"，
               # configure 直接失败。（支持 OpenSSL 3.0 新格式的分支是
               # CMake 3.20 才加的。）
-              # /opt/ssl3 是我们自己的**副本**，把那段压成一行字面量即可：
+              # /opt/ssl3 是我们自己编的副本，把那段压成一行字面量即可：
               # 3.5.5 -> 0xMNNFFPPS 布局 -> 0x30505000L
               sed -i "/^# define OPENSSL_VERSION_NUMBER/,/|0x0L )/c\\# define OPENSSL_VERSION_NUMBER 0x30505000L" \
-                /opt/ssl3/usr/include/openssl/opensslv.h
+                /opt/ssl3/include/openssl/opensslv.h
               echo "==> /opt/ssl3 的 OpenSSL 版本："
-              grep -n "define OPENSSL_VERSION_NUMBER" /opt/ssl3/usr/include/openssl/opensslv.h
-              grep -m1 OPENSSL_VERSION_TEXT /opt/ssl3/usr/include/openssl/opensslv.h || true
+              grep -n "define OPENSSL_VERSION_NUMBER" /opt/ssl3/include/openssl/opensslv.h
+              grep -m1 OPENSSL_VERSION_TEXT /opt/ssl3/include/openssl/opensslv.h || true
 
               # --- 编译 ---
               # 注意：**不要**加 -Wno-error=missing-template-keyword ——
@@ -822,11 +830,11 @@ jobs:
                 -DCMAKE_BUILD_TYPE=Release \
                 -DENABLE_PORTAUDIO=OFF \
                 -DONNXRUNTIME_DIR=/src/onnxruntime-linux-aarch64-1.17.1 \
-                -DOPENSSL_ROOT_DIR=/opt/ssl3/usr \
-                -DOPENSSL_INCLUDE_DIR=/opt/ssl3/usr/include \
-                -DOPENSSL_SSL_LIBRARY=/opt/ssl3/usr/lib64/libssl.so \
-                -DOPENSSL_CRYPTO_LIBRARY=/opt/ssl3/usr/lib64/libcrypto.so \
-                -DCMAKE_CXX_FLAGS="-Wno-error -Wno-error=unused-but-set-variable -Wno-error=deprecated-declarations -I /src/onnxruntime-linux-aarch64-1.17.1/include -I /opt/ssl3/usr/include -L/opt/ssl3/usr/lib64 -Wl,-rpath-link,/opt/ssl3/usr/lib64"
+                -DOPENSSL_ROOT_DIR=/opt/ssl3 \
+                -DOPENSSL_INCLUDE_DIR=/opt/ssl3/include \
+                -DOPENSSL_SSL_LIBRARY=/opt/ssl3/lib/libssl.so \
+                -DOPENSSL_CRYPTO_LIBRARY=/opt/ssl3/lib/libcrypto.so \
+                -DCMAKE_CXX_FLAGS="-Wno-error -Wno-error=unused-but-set-variable -Wno-error=deprecated-declarations -I /src/onnxruntime-linux-aarch64-1.17.1/include -I /opt/ssl3/include -L/opt/ssl3/lib -Wl,-rpath-link,/opt/ssl3/lib"
               cmake --build build --parallel "$(nproc)"
 
               # --- ABI 上限断言 ---
@@ -863,16 +871,16 @@ jobs:
               fi
 
               # --- 运行期依赖可解析性预检 ---
-              # libssl.so.3 只在 /opt/ssl3/usr/lib64（麒麟自己的 /usr/lib64
+              # libssl.so.3 只在 /opt/ssl3/lib（麒麟自己的 /usr/lib64
               # 没有它），所以 ldd 要给 LD_LIBRARY_PATH；交付镜像里它位于
               # /usr/lib64，会被 ld.so.cache 自动解析。
               echo "=== ldd ==="
-              LD_LIBRARY_PATH=/opt/ssl3/usr/lib64 \
+              LD_LIBRARY_PATH=/opt/ssl3/lib \
                 ldd "$BIN" | grep "not found" && { echo "::error::unresolved shared libraries"; exit 1; } || true
               # 同样不能用 `| head -20`：本步骤是 bash -euxo pipefail，
               # ldd 输出行数 > 20 时 head 提前关管道 → ldd SIGPIPE(141) →
               # pipefail 判定失败、步骤挂掉。sed 会走完全部输入。
-              LD_LIBRARY_PATH=/opt/ssl3/usr/lib64 ldd "$BIN" | sed -n 1,20p
+              LD_LIBRARY_PATH=/opt/ssl3/lib ldd "$BIN" | sed -n 1,20p
             '
 
       - name: Stage binary and shared libraries

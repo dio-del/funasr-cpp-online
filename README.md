@@ -249,8 +249,7 @@ mkdir -p fedora-rpms
 B=https://mirrors.aliyun.com/fedora/releases/44/Everything/aarch64/os/Packages
 for p in g/glibc-2.43-2.fc44.aarch64.rpm \
          g/glibc-common-2.43-2.fc44.aarch64.rpm \
-         o/openssl-libs-3.5.5-1.fc44.aarch64.rpm \
-         o/openssl-devel-3.5.5-1.fc44.aarch64.rpm; do
+         o/openssl-libs-3.5.5-1.fc44.aarch64.rpm; do
   curl -fsSL --retry 3 "$B/$p" -o "fedora-rpms/$(basename $p)"
 done
 
@@ -292,7 +291,7 @@ docker build -f src/websocket/docker/Dockerfile.kylin \
 ## 与 Ubuntu 版的差异说明
 - **基础镜像需自建**：麒麟容器镜像受限访问，官方 yum 源公开可用，脚本用引导容器 + `dnf --installroot` 产出真正的麒麟 V10 SP3 rootfs。
 - **二进制必须在麒麟内编译**：Ubuntu 24.04 编出的二进制需要 `GLIBC_2.34` + `GLIBCXX_3.4.32`，麒麟（glibc 2.28 / libstdc++ 7.3.0）跑不了。CI 有 ABI 上限断言守着（`GLIBC_ <= 2.28`、`GLIBCXX_ <= 3.4.24`）。
-- **OpenSSL 用 Fedora 44 的 3.5.5**（`libssl.so.3`）—— 麒麟 V10 SP3 源自带的 1.1.1f 达不到安全扫描要求（见下节），所以运行基座里用 Fedora 的同名 RPM 覆盖安装；编译时把同名 `openssl-libs` + `openssl-devel` 解包到 builder 镜像的 `/opt/ssl3`，通过 `-DOPENSSL_ROOT_DIR` 交给 CMake，二进制链的就是 `libssl.so.3`。TLS 由 websocketpp 提供，兼容性已核实。
+- **OpenSSL 用 Fedora 44 的 3.5.5**（`libssl.so.3`）—— 麒麟 V10 SP3 源自带的 1.1.1f 达不到安全扫描要求（见下节），所以运行基座里用 Fedora 的同名 RPM 覆盖安装。**编译阶段则在 builder 里从源码编译同版本 OpenSSL 3.5.5**（`/opt/ssl3`，gcc 7.3 + glibc 2.28 自洽），通过 `-DOPENSSL_ROOT_DIR` 交给 CMake —— 二进制链的就是 `libssl.so.3`，且符号版本节点与运行镜像里 Fedora 那份 3.5.5 一致。之所以不用 Fedora 预编译的 .so：它带 `.relr.dyn` 段（麒麟 binutils 2.34 不认识），且依赖 `GLIBC_2.34/2.38` 符号（麒麟 builder 只有 glibc 2.28）。TLS 由 websocketpp 提供，兼容性已核实。
 - **运行镜像不含任何编译工具链/开发包**：运行时依赖闭包约 73 个包，零 `gcc` / `make` / `*-devel`；CI 会扫描所有 `.so` 的 `ldd` 结果，出现 `not found` 即失败。
 - 两条流水线互不影响：Ubuntu（amd64/arm64）、银河麒麟（arm64）。
 

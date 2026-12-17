@@ -35,7 +35,8 @@
 #
 # 二进制在 build-kylin-base.sh 的 **PACKAGE_SET=builder** 镜像
 # （funasr-kylin-builder:10-sp3，带 gcc/g++ 7.3.0 与 dnf）里编译，
-# 编译时链接的是从 Fedora 44 取来的 OpenSSL 3.5.5（解包到 /opt/ssl3），
+# 编译时链接的是在 builder 里从源码编译的 OpenSSL 3.5.5（/opt/ssl3，
+# 与运行基座里的 Fedora openssl-libs 3.5.5 同版本，符号版本节点一致），
 # 所以产物的 DT_NEEDED 是 libssl.so.3，与本镜像里的 openssl-libs 对上。
 #
 # 之所以不在 Ubuntu(glibc 2.39 / GCC 13.3) 里编：

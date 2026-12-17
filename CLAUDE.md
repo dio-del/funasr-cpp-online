@@ -397,36 +397,62 @@ install 失败也回退到 `gpgcheck=0` 重试。
   其余 98 个可用。**容器内的脚本别用 `sort`**（宿主机上的 `sort` 不受影响）。
 * **Fedora 44 而不是 43/45**：43 的 openssl 是 3.5.1（差一点不达标），45 是 4.0.3（太激进）。
 
-### 麒麟版为什么 OpenSSL 也走「解包 /opt/ssl3」的路子
+### 麒麟版为什么 OpenSSL 要「从源码编一份」而不是用 Fedora 的包
 
-运行镜像的 `openssl-libs` 已经是 3.5.5（`libssl.so.3`），所以二进制必须链 `libssl.so.3`。
-编译在 builder 基座（麒麟 gcc 7.3.0）里做，**不能**装麒麟的 `openssl-devel`（1.1.1f）——
-CI 于是把 Fedora 的 `openssl-libs` + `openssl-devel` 解到 builder 的 `/opt/ssl3`，
-再用 `-DOPENSSL_ROOT_DIR=/opt/ssl3/usr` 交给 CMake。
+运行镜像的 `openssl-libs` 已经是 3.5.5（`libssl.so.3`），所以二进制必须链
+`libssl.so.3`。**但编译阶段不能用 Fedora 预编译的那份 .so**（连续踩了两层）：
 
-**解包不能用 `rpm -i --root=/opt/ssl3`**（踩过）：麒麟 builder 镜像里的 rpm 带
-**IMA 事务插件**（`/usr/lib/rpm/macros` 里 `%__transaction_ima` = `%{__plugindir}/ima.so`），
-解包时会尝试给每个文件写 `security.ima` xattr，容器里必然失败：
+1. `.relr.dyn`（SHT_RELR，RELR 压缩相对重定位）——
 
-```
-error: ima: could not apply signature on '/usr/lib64/engines-3/afalg.so;6b239a5f': Operation not permitted
-error: Plugin ima: hook fsm_file_prepare failed
-error: unpacking of archive failed on file /usr/lib64/engines-3/afalg.so;6b239a5f: cpio: (error 0x2)
-error: openssl-libs-1:3.5.5-1.fc44.aarch64: install failed
-```
+   ```
+   /usr/bin/ld: /opt/ssl3/usr/lib64/libcrypto.so: unknown type [0x13] section `.relr.dyn'
+   /usr/bin/ld: /opt/ssl3/usr/lib64/libcrypto.so: error adding symbols: file in wrong format
+   ```
 
-实测麒麟 **rpm 4.15.1 不支持 `--noplugins`**（二进制里没这个选项）。
-所以改成 `rpm2cpio … | cpio -idmu --quiet` 直接解包 —— 不走 rpm 事务、不加载任何插件、
-不用 `--initdb`。`cpio` 要装进 builder（`dnf install` 列表里已加）。
-`rpm2cpio` 的 `DT_NEEDED` 有 `libzstd.so.1` → 能解 Fedora 的 zstd payload（实测确认）。
+   它的**输入支持是 binutils 2.38 才加的**，麒麟 V10 SP3 只有 **binutils 2.34**
+   （源里最高也是 2.34，且没有 lld / mold，换链接器这条路走不通）。
 
-> 注意：**同一个坑只在 builder（麒麟 rpm）里出现**。`build-kylin-base.sh` 里那次
-> `rpm --root=/out -U ...` 跑在 openEuler 20.03 引导容器里，那个 rpm 不带 IMA 插件，
-> 所以不受影响（CI 上一轮已经验证它成功）。
+2. 更要命的是 glibc 符号版本 —— Fedora 44 是按 glibc 2.4x 编的，麒麟 builder
+   只有 **glibc 2.28**：
 
-Fedora 的 `libssl.so.3` 只要求 `GLIBC_2.17` 符号（`readelf -V` 实测），
-所以它在麒麟 glibc 2.28 的 builder 里也能正常链接与 `ldd`（`ldd` 时要给
-`LD_LIBRARY_PATH=/opt/ssl3/usr/lib64`，因为麒麟自己的 `/usr/lib64` 里没有它）。
+   ```
+   undefined reference to `__isoc23_strtoul@GLIBC_2.38'
+   undefined reference to `pthread_join@GLIBC_2.34'
+   undefined reference to `dlopen@GLIBC_2.34'
+   ...（glibc 2.33 起的 stat/fstat，2.34 起并进 libc 的 pthread_* / dl*）
+   ```
+
+**最终做法**：在 builder 里**用麒麟自己的 gcc 7.3 + glibc 2.28 从源码编 OpenSSL 3.5.5**
+到 `/opt/ssl3`（`./Configure linux-aarch64 --prefix=/opt/ssl3 --libdir=lib
+shared no-tests no-docs no-apps` + `make` + `make install_sw`）。
+- 版本与运行镜像的 `openssl-libs 3.5.5` **完全相同** → 符号版本节点
+  （`OPENSSL_3.0.0` / `3.2.0` / `3.3.0` / `3.4.0` / `3.5.0`）对得上，
+  运行期能加载 Fedora 那份 `libssl.so.3`；
+- 产物只依赖 `GLIBC_2.17` 之类的低版本符号，能往运行镜像里搬；
+- 这也和 Ubuntu 流水线一致（那边同样是源码编 OpenSSL）。
+- 源码 tarball 由 workflow 的「Download OpenSSL 3.5.5 source」步骤下到工作区，
+  `docker run -v "$PWD:/src"` 后在容器里 `/src/openssl-3.5.5.tar.gz`。
+- 需要 `perl-Text-Template`（OpenSSL 的 Configure 硬依赖，麒麟 base 源有
+  `1.53-4.ky10`），顺带装了 `perl-IPC-Cmd`。
+
+> **附带知识（供以后参考）**：如果想直接解 Fedora 的 rpm 拿头文件/库，
+> `rpm -i --root=/opt/ssl3` 会被麒麟 rpm 的 **IMA 事务插件**拦死
+> （`%__transaction_ima` = `%{__plugindir}/ima.so`，容器里写不了 `security.ima`）：
+> ```
+> error: ima: could not apply signature on '...': Operation not permitted
+> error: Plugin ima: hook fsm_file_prepare failed
+> error: unpacking of archive failed ... cpio: (error 0x2)
+> ```
+> 麒麟 rpm 4.15.1 **不支持 `--noplugins`**；绕过办法是
+> `rpm2cpio X.rpm | cpio -idmu --quiet`（不走 rpm 事务/不加载插件）。
+> 另外 `.relr.dyn` 段可以用一个小脚本把 `sh_type` 改成 `SHT_PROGBITS`
+> 并清掉 `SHF_ALLOC` 来「中性化」，老 ld 就能读（本地用 binutils 2.34 编的 ld +
+> `gcc -shared -fPIC -Wl,-z,pack-relative-relocs` 造的库验证过）。
+> 但 glibc 2.28 的 ABI 差距没法用这个方法绕，所以最终走源码编译。
+>
+> 注意：**IMA 那个坑只在 builder（麒麟 rpm）里出现**。`build-kylin-base.sh`
+> 里那次 `rpm --root=/out -U ...` 跑在 openEuler 20.03 引导容器里，
+> 那个 rpm 不带 IMA 插件，不受影响。
 
 **OpenSSL 头文件必须自己加 `-I`**：项目的
 `src/websocket/bin/CMakeLists.txt` 只在 `if(WIN32)` 分支里写了
@@ -435,30 +461,14 @@ Fedora 的 `libssl.so.3` 只要求 `GLIBC_2.17` 符号（`readelf -V` 实测）�
 `OPENSSL_INCLUDE_DIR` 加进 include 路径 —— 以前能编过是因为装了麒麟的
 `openssl-devel`（头文件在 `/usr/include`），现在为了链 `libssl.so.3` 故意不装它。
 所以 CI 的 `CMAKE_CXX_FLAGS` 里带了
-`-I /opt/ssl3/usr/include -L/opt/ssl3/usr/lib64 -Wl,-rpath-link,/opt/ssl3/usr/lib64`。
+`-I /opt/ssl3/include -L/opt/ssl3/lib -Wl,-rpath-link,/opt/ssl3/lib`。
 
-**链接前必须把 Fedora 库里的 `.relr.dyn` 段「中性化」**（踩过，链接阶段挂）：
-
-```
-/usr/bin/ld: /opt/ssl3/usr/lib64/libcrypto.so: unknown type [0x13] section `.relr.dyn'
-/usr/bin/ld: /opt/ssl3/usr/lib64/libcrypto.so: error adding symbols: file in wrong format
-```
-
-Fedora 44 用 **RELR 压缩相对重定位**（`.relr.dyn`，段类型 `SHT_RELR` = 0x13），
-而**输入支持是 binutils 2.38 才加的**；麒麟 V10 SP3 只有 **binutils 2.34**
-（源里最高也是 2.34，且没有 lld / mold / 新 gold，这条路走不通）。
-`scripts/patch-elf-relr.py`（`src/websocket/docker/patch-elf-relr.py`）把
-**链接期副本**（`/opt/ssl3`）里 `.relr.dyn` 的 `sh_type` 改成 `SHT_PROGBITS`
-并清掉 `SHF_ALLOC` 标志 —— bfd 就当普通非分配段跳过，动态符号表与版本信息
-完全不动，链接出的二进制里 `DT_NEEDED` 仍是 `libssl.so.3`。
-**运行镜像里仍是 Fedora 的原始库**，由 Fedora 的 glibc 2.43 正常支持 `DT_RELR`。
-
-本地验证方法（可复用）：用 binutils 2.34 源码编个 `ld`
-（`./configure --disable-nls --disable-werror --disable-gdb --disable-gas
---disable-gprof --disable-binutils && make -j all-ld`），再用
-`gcc -shared -fPIC -Wl,-z,pack-relative-relocs` 造一个带 `.relr.dyn` 的库，
-`gcc -B<dir-with-old-ld>` 链接即可复现/验证（实测：改之前报上面两条，
-改之后链接成功且 `NEEDED libfoo.so`、版本化符号正常解析）。
+**老 CMake 认不出 OpenSSL 3.x 的版本号**：麒麟自带 cmake 3.16.5 的 FindOpenSSL
+只会解析 `# define OPENSSL_VERSION_NUMBER 0x...` 这种单行字面量，而 OpenSSL 3.x
+把它写成了多行表达式（`((OPENSSL_VERSION_MAJOR<<28) | ...)`）→ 正则匹配不到 →
+`list(GET ... 0 ...)` 报 `list GET given empty list`。所以编译前把
+`/opt/ssl3/include/openssl/opensslv.h` 里那段 sed 成一行
+`# define OPENSSL_VERSION_NUMBER 0x30505000L`（3.5.5 → `MNNFFPPS` 布局）。
 
 ### `set -o pipefail` 下的 `| head -N` 会 SIGPIPE（踩过，退出码 141）
 
