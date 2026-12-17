@@ -323,6 +323,52 @@ ARCH=aarch64 ./src/websocket/docker/build-kylin-base.sh
 
 另外脚本会先 `tar -tf` 校验 tar 流完整性，再 `docker import` —— 容器内安装失败时 tar 是不完整的，必须在这里就挡住，否则会导出一个半截镜像而真正的错误被掩盖。
 
+**6. 引导镜像的 rpmdb 后端必须与麒麟一致（`bdb`）。**
+这是最隐蔽的一个坑：rootfs 的**内容**完全正确、`/etc/os-release` 也确实是麒麟，
+但**麒麟自己的 rpm 读不出任何包** —— `rpm -q glibc` 报 `package glibc is not
+installed`（exit 5），后续在镜像里 `dnf install` 也会把已装的包当成没装。
+
+原因：麒麟 V10 SP3 的 rpm 4.15.1 在 `/usr/lib/rpm/macros` 里写死（实测 RPM 内容）
+
+```
+%_dbpath     %{_var}/lib/rpm   ->  /var/lib/rpm
+%_db_backend bdb               ->  Berkeley DB
+```
+
+而**引导容器的 rpm 决定了 rootfs 里 rpmdb 的格式与路径**。实测各 openEuler 版本：
+
+| 引导镜像 | rpm | `%_db_backend` | 可用 |
+|---|---|---|---|
+| openEuler 20.03-LTS | 4.15.1 | **bdb** | ✅ |
+| openEuler 22.03-LTS | 4.17.0 | ndb | ❌ |
+| openEuler 24.03-LTS | 4.19.x | sqlite（已移除 bdb） | ❌ |
+
+最初用的 24.03 就是 sqlite 后端，rpmdb 落在 `/usr/lib/sysimage/rpm/rpmdb.sqlite`，
+麒麟的 rpm 只认 `/var/lib/rpm` 下的 BDB `Packages` 文件 → 全表读不到。
+
+**修法**（三层防护）：
+1. 引导镜像默认改用 `openeuler/openeuler:20.03-lts` 系列（rpm 4.15.1 + bdb，与麒麟同源同格式），
+   候选列表按顺序 `docker pull`，第一个能拉下来的即用。
+2. **容器内前置校验**：`rpm --eval %{_db_backend}` / `%{_dbpath}` 必须是 `bdb` / `/var/lib/rpm`，
+   否则立刻失败并提示换引导镜像 —— 不再产出一个坏镜像再在事后迷路。
+3. **导入前断言**：直接读 rootfs 里**麒麟自己**的 `macros`，按它期望的后端核对 db 文件
+   （bdb→`<dbpath>/Packages`、ndb→`Packages.db`、sqlite→`rpmdb.sqlite`），并禁止出现
+   与之冲突的文件。
+
+> 注意 sed 正则要写成 `[[:space:]]\+`（至少一个空白）—— 否则 `%_dbpath_rebuild`
+> 那一行也会被 `^%_dbpath` 误匹配。
+
+**7. `gpgcheck=1` 的回退必须覆盖到 `install`，不能只覆盖 `makcache`。**
+`dnf makcache` 只拉元数据、**不校验包签名**，所以它成功不代表签名能过。
+CI 编译步骤装的是 `gcc` / `openssl-devel` 等**基础镜像里没有**的包，会真正下载并校验签名 ——
+一旦某个包的签名与镜像内置公钥对不上就会硬失败。现在编译步骤是
+`dnf install ... || { write_kylin_repo; dnf clean all; dnf install ...; }`，
+install 失败也回退到 `gpgcheck=0` 重试。
+
+> 反过来，`Dockerfile.kylin` 的 runtime 阶段装的包（`ca-certificates` / `libstdc++` /
+> `libgcc` / `openssl-libs` / `alsa-lib`）基础镜像里**已经有了**，`dnf install` 是
+> no-op、根本不会触发签名校验，所以那里不需要回退。
+
 #### 成品镜像的源配置与签名校验（合规点）
 
 麒麟官方的 repo 文件（由 `kylin-repos` 包提供）本身就是完整的：

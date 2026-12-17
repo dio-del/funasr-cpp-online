@@ -24,16 +24,47 @@
 # 可用环境变量：
 #   ARCH         目标架构：aarch64（默认）| x86_64 | loongarch64
 #   IMAGE        产出镜像名（默认 funasr-kylin-base:10-sp3）
-#   BOOTSTRAP    引导镜像（默认 openeuler/openeuler:24.03-lts，仅用来跑 dnf）
+#   BOOTSTRAP    引导镜像（默认自动挑选，见下方「引导镜像的硬性要求」）
 #   REPO_ROOT    麒麟源根（默认官方 update.cs2c.com.cn）
+#
+# ============================================================================
+# !!! 引导镜像的硬性要求：rpmdb 后端必须与麒麟一致 !!!
+#
+# 麒麟 V10 SP3 的 rpm 4.15.1 在 /usr/lib/rpm/macros 里写死（实测 RPM 内容）：
+#     %_dbpath     %{_var}/lib/rpm   ->  /var/lib/rpm
+#     %_db_backend bdb               ->  Berkeley DB
+#
+# 引导容器的 rpm 决定了 rootfs 里 rpmdb 的**格式和路径**。如果引导镜像的 rpm
+# 用 sqlite / ndb 后端，产出的 rootfs 里就是 /usr/lib/sysimage/rpm/rpmdb.sqlite
+# 之类，**麒麟自己的 rpm 完全读不出来** —— 表现是导入后
+# `rpm -q glibc` 报 "package glibc is not installed"（exit 5），
+# 后续在镜像里 `dnf install` 也会把已装的包当成没装。
+#
+# 实测各 openEuler 版本的 rpm 后端（读各自 RPM 的 macros）：
+#     openEuler 20.03-LTS  rpm 4.15.1   %_db_backend bdb     可用
+#     openEuler 22.03-LTS  rpm 4.17.0   %_db_backend ndb     不可用
+#     openEuler 24.03-LTS  rpm 4.19.x   sqlite（已移除 bdb） 不可用
+#
+# 所以默认引导镜像用 openEuler 20.03-LTS 系列，并在容器内做前置校验 ——
+# 后端不对就立刻失败并给出可操作的提示，而不是产出一个坏镜像再在事后迷路。
 # ============================================================================
 set -euo pipefail
 
 ARCH="${ARCH:-aarch64}"
 IMAGE="${IMAGE:-funasr-kylin-base:10-sp3}"
-BOOTSTRAP="${BOOTSTRAP:-openeuler/openeuler:24.03-lts}"
+BOOTSTRAP="${BOOTSTRAP:-}"
 REPO_ROOT="${REPO_ROOT:-https://update.cs2c.com.cn/NS/V10/V10SP3/os/adv/lic}"
 RELEASEVER="10-SP3"
+
+# 引导镜像候选：全部是 rpm 4.15.1 + %_db_backend bdb + %_dbpath /var/lib/rpm。
+# 按顺序挑第一个能拉下来的；显式设置 BOOTSTRAP 时不启用候选列表。
+BOOTSTRAP_CANDIDATES=(
+  openeuler/openeuler:20.03-lts
+  openeuler/openeuler:20.03-lts-sp1
+  openeuler/openeuler:20.03-lts-sp2
+  openeuler/openeuler:20.03-lts-sp3
+  openeuler/openeuler:20.03-lts-sp4
+)
 
 case "$ARCH" in
   aarch64|x86_64|loongarch64) ;;
@@ -41,10 +72,28 @@ case "$ARCH" in
 esac
 
 echo "==> 构建参数"
-echo "    ARCH      = $ARCH"
-echo "    IMAGE     = $IMAGE"
-echo "    BOOTSTRAP = $BOOTSTRAP"
-echo "    源        = $REPO_ROOT/{base,updates}/$ARCH"
+echo "    ARCH  = $ARCH"
+echo "    IMAGE = $IMAGE"
+echo "    源    = $REPO_ROOT/{base,updates}/$ARCH"
+
+if [ -z "$BOOTSTRAP" ]; then
+  echo "==> 选择引导镜像（要求 rpm 4.15.1 + %_db_backend=bdb + %_dbpath=/var/lib/rpm）"
+  for cand in "${BOOTSTRAP_CANDIDATES[@]}"; do
+    if docker pull "$cand" >/dev/null 2>&1; then
+      BOOTSTRAP="$cand"
+      echo "    选用 $BOOTSTRAP"
+      break
+    fi
+    echo "    跳过（拉取失败）: $cand"
+  done
+  if [ -z "$BOOTSTRAP" ]; then
+    echo "错误: 没有一个候选引导镜像可用" >&2
+    echo "      可手动指定，例如 BOOTSTRAP=rockylinux:8（rpm 4.14，同样是 bdb）" >&2
+    exit 1
+  fi
+else
+  echo "    BOOTSTRAP = $BOOTSTRAP（由环境变量指定）"
+fi
 
 # tar 中转文件。容器把 rootfs 打成 tar 流写到 stdout，这里重定向到这个文件。
 # 该文件由 host 用户创建（属 host 用户），清理时不会有权限问题 ——
@@ -82,6 +131,27 @@ docker run --rm \
     # 正确做法：所有日志逐条用 >&2 重定向。
 
     mkdir -p /out
+
+    # ---------------------------------------------------------------------
+    # 前置校验：引导容器的 rpmdb 后端必须与麒麟一致
+    #
+    # 麒麟 rpm 4.15.1 期望 %_db_backend=bdb + %_dbpath=/var/lib/rpm。
+    # 引导容器的 rpm 决定 rootfs 里 rpmdb 的格式与路径 —— 后端不对的话，
+    # 产出的 rootfs 麒麟自己的 rpm 读不出来（rpm -q 全部报未安装）。
+    # 在这里立刻失败，比导出一个坏镜像再在事后校验里迷路要好。
+    # ---------------------------------------------------------------------
+    BE="$(rpm --eval "%{_db_backend}" 2>/dev/null || true)"
+    BP="$(rpm --eval "%{_dbpath}" 2>/dev/null || true)"
+    echo "==> 引导容器: $(rpm --version 2>/dev/null || echo "rpm 不可用")" >&2
+    echo "    %_db_backend = ${BE:-<取不到>}" >&2
+    echo "    %_dbpath     = ${BP:-<取不到>}" >&2
+    if [ "$BE" != "bdb" ] || [ "$BP" != "/var/lib/rpm" ]; then
+      echo "错误: 引导镜像的 rpmdb 后端与麒麟不兼容" >&2
+      echo "      麒麟 rpm 4.15.1 期望 %_db_backend=bdb + %_dbpath=/var/lib/rpm" >&2
+      echo "      当前引导镜像是 %_db_backend=${BE:-?} %_dbpath=${BP:-?}" >&2
+      echo "      请改用 BOOTSTRAP=openeuler/openeuler:20.03-lts" >&2
+      exit 1
+    fi
 
     # ---------------------------------------------------------------------
     # repo 配置必须写进 **installroot**（/out/etc/yum.repos.d），不是宿主。
@@ -144,13 +214,20 @@ EOF
     dnf --installroot=/out "--releasever=${RELEASEVER}" repolist >&2 || true
 
     # 分两次安装：
-    #   第一批：dnf + bash + coreutils + 官方 GPG key —— 让 rootfs 里先有
-    #           可用的 shell 和包管理器，后续事务的 %post 脚本才能正常执行。
+    #   第一批：dnf + bash + coreutils + 官方 GPG key + kylin-repos ——
+    #           让 rootfs 里先有可用的 shell 和包管理器，后续事务的 %post
+    #           脚本才能正常执行；同时把官方 repo 文件和公钥装进来。
     #   第二批：其余全部依赖。
-    dnf "${dnf_opts[@]}" install -y dnf bash coreutils kylin-gpg-keys >&2
+    #
+    # kylin-repos 会往 /out/etc/yum.repos.d/ 里装一个官方 repo 文件
+    # （aarch64 上叫 kylin_aarch64.repo，x86_64 上叫 kylin_x86_64.repo），
+    # 定义了 ks10-adv-os / ks10-adv-updates / ks10-adv-addons 三个源。
+    # 显式列出它，保证成品镜像里一定有官方源配置。
+    dnf "${dnf_opts[@]}" install -y dnf bash coreutils kylin-gpg-keys kylin-repos >&2
 
     dnf "${dnf_opts[@]}" install -y \
           kylin-release \
+          kylin-repos \
           bash \
           coreutils \
           diffutils \
@@ -185,6 +262,33 @@ EOF
     rm -rf /out/var/cache/dnf
     rm -rf /out/var/log/* /out/tmp/* /out/var/tmp/* || true
 
+    # ---------------------------------------------------------------------
+    # 成品镜像的源配置收敛
+    #
+    # 构建期我们用的是自己写的 kylin.repo（gpgcheck=0，因为 key 当时还没
+    # 装进来，无法自举）。成品镜像里应该只保留**官方**的 repo 文件 ——
+    # 它的 gpgcheck=1，而官方公钥已经随 kylin-gpg-keys 装进来了。
+    # 这样交付出去的镜像在任何有网环境里做 dnf 安装都是带签名校验的，
+    # 满足信创的供应链完整性要求。
+    #
+    # 只删我们自己的那一个文件名，不动官方文件（官方文件名带架构，
+    # aarch64 是 kylin_aarch64.repo，x86_64 是 kylin_x86_64.repo）。
+    # ---------------------------------------------------------------------
+    rm -f /out/etc/yum.repos.d/kylin.repo
+
+    echo "==> 校验官方源与 GPG 公钥" >&2
+    if [ ! -f /out/etc/pki/rpm-gpg/RPM-GPG-KEY-kylin ]; then
+      echo "错误: 成品镜像里没有官方 GPG 公钥（kylin-gpg-keys 没装上？）" >&2
+      exit 1
+    fi
+    if ! ls /out/etc/yum.repos.d/*.repo >/dev/null 2>&1; then
+      echo "错误: 成品镜像里没有麒麟官方 repo 文件（kylin-repos 没装上？）" >&2
+      exit 1
+    fi
+    ls -1 /out/etc/yum.repos.d/ >&2
+    echo "--- 官方 repo 内容 ---" >&2
+    cat /out/etc/yum.repos.d/*.repo >&2
+
     # --- 校验 rootfs 确实是麒麟，而不是 openEuler ---
     echo "==> 校验 rootfs 的发行版标识" >&2
     if [ ! -f /out/etc/os-release ]; then
@@ -194,6 +298,41 @@ EOF
     grep -E "^(NAME|VERSION|ID)=" /out/etc/os-release >&2 || true
     if ! grep -qiE "kylin" /out/etc/os-release; then
       echo "错误: rootfs 不是麒麟系统（os-release 里没有 Kylin）" >&2
+      exit 1
+    fi
+
+    # ---------------------------------------------------------------------
+    # 校验 rpmdb 的格式/路径与**麒麟自己的** rpm 期望一致（最关键的一条）
+    #
+    # 直接读 rootfs 里麒麟 rpm 的 macros，按它期望的后端核对 db 文件：
+    #     bdb    -> <dbpath>/Packages
+    #     ndb    -> <dbpath>/Packages.db
+    #     sqlite -> <dbpath>/rpmdb.sqlite
+    # 麒麟是 bdb；引导容器若用别的后端，这里必然对不上，立即失败。
+    #
+    # 注意 sed 的正则要写成 `[[:space:]]\+`（至少一个空白）—— 否则
+    # `%_dbpath_rebuild` 这一行也会被 `^%_dbpath` 误匹配。
+    # ---------------------------------------------------------------------
+    echo "==> 校验 rpmdb 格式与麒麟 rpm 的期望一致" >&2
+    KY_BE="$(sed -n "s/^%_db_backend[[:space:]]\+//p" /out/usr/lib/rpm/macros 2>/dev/null | tail -1)"
+    KY_BP="$(sed -n "s/^%_dbpath[[:space:]]\+//p" /out/usr/lib/rpm/macros 2>/dev/null | tail -1)"
+    KY_BP="$(printf "%s" "$KY_BP" | sed "s|%{_var}|/var|g")"
+    echo "    麒麟 rpm 期望: %_db_backend=${KY_BE:-?}  %_dbpath=${KY_BP:-?}" >&2
+    case "${KY_BE}" in
+      bdb)    KY_WANT="${KY_BP}/Packages";     KY_FORBID="${KY_BP}/rpmdb.sqlite" ;;
+      ndb)    KY_WANT="${KY_BP}/Packages.db";  KY_FORBID="" ;;
+      sqlite) KY_WANT="${KY_BP}/rpmdb.sqlite"; KY_FORBID="" ;;
+      *) echo "错误: 读不出麒麟的 %_db_backend（当前值: ${KY_BE:-空}）" >&2; exit 1 ;;
+    esac
+    if [ ! -f "/out${KY_WANT}" ]; then
+      echo "错误: rootfs 里没有麒麟期望的 rpmdb 文件 /out${KY_WANT}" >&2
+      echo "      实际 dbpath 内容：" >&2
+      ls -la "/out${KY_BP}" >&2 || echo "      （/out${KY_BP} 不存在）" >&2
+      exit 1
+    fi
+    echo "    OK: /out${KY_WANT} 存在" >&2
+    if [ -n "$KY_FORBID" ] && [ -f "/out${KY_FORBID}" ]; then
+      echo "错误: rootfs 里存在与麒麟不兼容的 rpmdb 文件 /out${KY_FORBID}" >&2
       exit 1
     fi
 
@@ -232,8 +371,20 @@ docker run --rm "$IMAGE" /bin/sh -c '
   set -e
   echo "--- /etc/os-release ---"
   cat /etc/os-release
+  echo "--- rpmdb ---"
+  echo "    rpm      = $(rpm --version)"
+  echo "    backend  = $(rpm --eval "%{_db_backend}")"
+  echo "    dbpath   = $(rpm --eval "%{_dbpath}")"
+  ls -la "$(rpm --eval "%{_dbpath}")" 2>/dev/null | head -20 || true
   echo "--- 关键包 ---"
-  rpm -q glibc libstdc++ openssl-libs kylin-release kylin-gpg-keys
+  if ! rpm -q glibc libstdc++ openssl-libs kylin-release kylin-gpg-keys; then
+    echo >&2
+    echo "错误: 镜像里的 rpmdb 读不出已安装的包。" >&2
+    echo "      多半是引导镜像的 rpmdb 后端与麒麟 rpm 4.15.1 不兼容" >&2
+    echo "      （麒麟要求 %_db_backend=bdb + %_dbpath=/var/lib/rpm）。" >&2
+    echo "      请确认 BOOTSTRAP 用的是 openEuler 20.03-LTS 系列。" >&2
+    exit 1
+  fi
   echo "--- glibc 版本 ---"
   ldd --version | head -1
   echo "--- /bin/bash 可用性 ---"
@@ -244,7 +395,7 @@ docker run --rm "$IMAGE" /bin/sh -c '
 '
 
 echo
-echo "✅ 完成。基础镜像：$IMAGE"
+echo "完成。基础镜像：$IMAGE"
 echo "   下一步可以构建应用镜像："
 echo "     docker build -f src/websocket/docker/Dockerfile.kylin \\"
 echo "       --build-arg BASE_IMAGE=$IMAGE \\"

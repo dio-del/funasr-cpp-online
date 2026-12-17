@@ -321,6 +321,12 @@ docker build -f src/websocket/docker/Dockerfile.kylin \
 若贵方已有授权的麒麟基础镜像，直接 `--build-arg BASE_IMAGE=<你们的镜像>` 即可，无需改 Dockerfile。
 
 脚本内部做的事：引导容器（公开的 openEuler，仅用来跑 dnf）+ `dnf --installroot` 把麒麟的包装进容器内的 `/out` → 打成 tar 流 → 校验完整性 → `docker import` 成镜像。因为 `--installroot` 与引导容器文件系统隔离，**装进 rootfs 的是麒麟自己的 glibc 2.28**，引导容器是哪个发行版不影响结果。
+> **引导镜像的硬性要求**：引导容器的 rpm 决定了 rootfs 里 rpmdb 的格式，而麒麟的
+> rpm 4.15.1 只认 `%_db_backend=bdb` + `%_dbpath=/var/lib/rpm`（Berkeley DB）。
+> 实测 openEuler 24.03 是 sqlite、22.03 是 ndb，都不兼容；所以脚本默认用
+> **openEuler 20.03-LTS**（rpm 4.15.1 + bdb，与麒麟同源同格式），并在容器内做前置
+> 校验 + 导入前断言，后端不对会立刻失败并提示换引导镜像。
+
 
 > **关于签名校验**：成品镜像内置麒麟官方 repo 文件（`ks10-adv-os` /
 > `ks10-adv-updates`，`gpgcheck=1`）与官方 GPG 公钥（`kylin-gpg-keys` 包提供，

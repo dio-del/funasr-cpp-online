@@ -979,9 +979,20 @@ jobs:
               # 预装了它 —— 麒麟基础镜像没有这个前提。
               # 麒麟的 openssl-devel 是 1.1.1f（libssl.so.1.1），二进制链的
               # 就是它，运行期由 openssl-libs 1.1.1f 提供 —— SONAME 自然对上。
+              # 注意：这里的包**基础镜像里没有**，会真正下载并做签名校验。
+              # 官方源是 gpgcheck=1，若个别包的签名与镜像内置公钥对不上，
+              # 上面 makcache 阶段是发现不了的（makcache 不校验包签名），
+              # 会在 install 时硬失败 —— 所以这里必须再兜一层回退。
               dnf install -y --setopt=install_weak_deps=False \
                 gcc gcc-c++ make cmake perl tar gzip git which file \
-                openssl-devel
+                openssl-devel || {
+                echo "==> 官方源（gpgcheck=1）安装失败，回退到自建源（gpgcheck=0）重试"
+                write_kylin_repo
+                dnf clean all
+                dnf install -y --setopt=install_weak_deps=False \
+                  gcc gcc-c++ make cmake perl tar gzip git which file \
+                  openssl-devel
+              }
 
               # --- 编译 ---
               cmake -S src/websocket -B build \
