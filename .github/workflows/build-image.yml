@@ -763,6 +763,25 @@ jobs:
               ln -sfn lib64 /opt/ssl3/usr/lib
               ls -l /opt/ssl3/usr/lib64/libssl.so /opt/ssl3/usr/lib64/libssl.so.3
 
+              # --- 让麒麟的老 ld（binutils 2.34）能读 Fedora 的库 ---
+              # Fedora 44 的 libssl.so.3 / libcrypto.so.3 带 `.relr.dyn` 段
+              # （SHT_RELR，压缩相对重定位）。**SHT_RELR 的输入支持是
+              # binutils 2.38 才加的**，麒麟 V10 SP3 只有 binutils 2.34，
+              # 链接时报（CI 实测）：
+              #   /usr/bin/ld: /opt/ssl3/usr/lib64/libcrypto.so: unknown type
+              #                 [0x13] section .relr.dyn
+              #   /usr/bin/ld: ... error adding symbols: file in wrong format
+              # 麒麟源里也没有更新的 ld（binutils 最高 2.34，没有 lld/mold），
+              # 所以把**链接期副本**里的 `.relr.dyn` 段 sh_type 改成
+              # SHT_PROGBITS 并清掉 SHF_ALLOC 标志 —— bfd 就会当普通非分配
+              # 段跳过。动的是 /opt/ssl3 这份副本；运行镜像里仍是 Fedora 的
+              # 原始库，由 Fedora 的 glibc 2.43 正常支持 DT_RELR。
+              # （脚本自带复核：改完再扫一遍，还有 SHT_RELR 就退出 1）
+              python3 /src/src/websocket/docker/patch-elf-relr.py \
+                /opt/ssl3/usr/lib64/libssl.so.3.5.5 \
+                /opt/ssl3/usr/lib64/libcrypto.so.3.5.5
+              readelf -S /opt/ssl3/usr/lib64/libcrypto.so.3.5.5 | grep -i relr
+
               # --- 让老 CMake 也能认出 OpenSSL 3.x 的版本号 ---
               # 麒麟自带的 cmake 是 3.16.5，它的 FindOpenSSL 只会解析
               #   # define OPENSSL_VERSION_NUMBER 0x...

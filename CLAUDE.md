@@ -437,6 +437,29 @@ Fedora 的 `libssl.so.3` 只要求 `GLIBC_2.17` 符号（`readelf -V` 实测）�
 所以 CI 的 `CMAKE_CXX_FLAGS` 里带了
 `-I /opt/ssl3/usr/include -L/opt/ssl3/usr/lib64 -Wl,-rpath-link,/opt/ssl3/usr/lib64`。
 
+**链接前必须把 Fedora 库里的 `.relr.dyn` 段「中性化」**（踩过，链接阶段挂）：
+
+```
+/usr/bin/ld: /opt/ssl3/usr/lib64/libcrypto.so: unknown type [0x13] section `.relr.dyn'
+/usr/bin/ld: /opt/ssl3/usr/lib64/libcrypto.so: error adding symbols: file in wrong format
+```
+
+Fedora 44 用 **RELR 压缩相对重定位**（`.relr.dyn`，段类型 `SHT_RELR` = 0x13），
+而**输入支持是 binutils 2.38 才加的**；麒麟 V10 SP3 只有 **binutils 2.34**
+（源里最高也是 2.34，且没有 lld / mold / 新 gold，这条路走不通）。
+`scripts/patch-elf-relr.py`（`src/websocket/docker/patch-elf-relr.py`）把
+**链接期副本**（`/opt/ssl3`）里 `.relr.dyn` 的 `sh_type` 改成 `SHT_PROGBITS`
+并清掉 `SHF_ALLOC` 标志 —— bfd 就当普通非分配段跳过，动态符号表与版本信息
+完全不动，链接出的二进制里 `DT_NEEDED` 仍是 `libssl.so.3`。
+**运行镜像里仍是 Fedora 的原始库**，由 Fedora 的 glibc 2.43 正常支持 `DT_RELR`。
+
+本地验证方法（可复用）：用 binutils 2.34 源码编个 `ld`
+（`./configure --disable-nls --disable-werror --disable-gdb --disable-gas
+--disable-gprof --disable-binutils && make -j all-ld`），再用
+`gcc -shared -fPIC -Wl,-z,pack-relative-relocs` 造一个带 `.relr.dyn` 的库，
+`gcc -B<dir-with-old-ld>` 链接即可复现/验证（实测：改之前报上面两条，
+改之后链接成功且 `NEEDED libfoo.so`、版本化符号正常解析）。
+
 ### `set -o pipefail` 下的 `| head -N` 会 SIGPIPE（踩过，退出码 141）
 
 容器脚本是 `bash -euxo pipefail -c '...'`。写
