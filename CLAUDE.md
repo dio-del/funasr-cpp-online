@@ -419,6 +419,50 @@ denied: installation not allowed to Write organization package
 
 如果目标 CPU 包含龙芯，本方案不适用，阻塞点有四个：Microsoft 不提供 LoongArch64 的 ONNX Runtime 预编译二进制；仓库里的 ffmpeg 只有 linux64/linuxarm64；Dockerfile 的 OpenSSL Configure 目标只映射了 x86_64/aarch64；CI 没有 LoongArch runner（只能 QEMU 模拟，编 ORT 极慢）。
 
+### 冒烟测试断言踩过的坑
+
+**1. `elfutils` / `pkgconf` 不是编译工具链，不该进黑名单。**
+首次构建在 `test-image-kylin` 的「无编译工具链」断言上失败：
+
+```
+Error: compiler toolchain found in the runtime image:
+  pkgconf-1.7.3-2.ky10.aarch64
+  elfutils-0.180-15.p04.ky10.aarch64
+```
+
+元数据实证结论：
+
+| 包 | 为什么必须留 |
+|---|---|
+| `elfutils` | **麒麟 rpm 的硬依赖**。`rpm-libs-4.15.1-37.p02.se.01.ky10` 的 requires 含 `libdw.so.1(ELFUTILS_0.159)(64bit)` / `libelf.so.1()(64bit)` / `libelf.so.1(ELFUTILS_1.0)(64bit)`，全部由 elfutils provides。移除它 rpm 本身失效 —— 连断言自己的 `rpm -qa` 都跑不起来 |
+| `pkgconf` | pkg-config 的实现，实测只有 4 个 requires（纯 libc），不含任何编译器 |
+
+**修法**：从黑名单移除这两个，但 `pkgconf-m4`（m4 宏文件）仍保留，
+`*-devel` 也照旧会被拦 —— 真正的开发包一个都跑不掉。
+
+**2. `rpm -qa` 输出的是 NEVRA，`-devel$` 在上面完全失效。**
+这是个更隐蔽的问题：断言第二条用 `grep -E -- '-devel$' /tmp/rpm.txt`，
+但 `rpm -qa` 输出的是 `name-version-release.arch`：
+
+```
+openssl-devel-1.1.1f-15.p37.ky10.aarch64   <- 不以 -devel 结尾
+```
+
+所以这条守卫**匹配不到任何包**，等于形同虚设 —— 哪天有 `-devel` 包被拖进
+运行镜像，CI 也不会报警。
+
+**修法**：额外用 `rpm -qa --qf '%{NAME}\n'` 取纯包名，断言基于纯包名：
+
+```bash
+docker run --rm --platform linux/arm64 \
+  --entrypoint rpm "$KY_IMAGE" -qa --qf '%{NAME}\n' > /tmp/rpm-names.txt
+bad="$(grep -E '^(gcc|...)' /tmp/rpm-names.txt | grep -vE '^libgcc' || true)"
+devel="$(grep -E -- '-devel$' /tmp/rpm-names.txt || true)"
+```
+
+> Ubuntu 那条线**不受影响**：它用 `dpkg -l` + `awk '$1=="ii"{print $2}'`
+> 取的本来就是包名字段。
+
 ## 架构详解
 
 ### 引擎层（`src/onnxruntime`）

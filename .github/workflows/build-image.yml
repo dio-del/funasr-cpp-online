@@ -838,14 +838,39 @@ jobs:
           docker run --rm --platform linux/arm64 \
             --entrypoint rpm "$KY_IMAGE" -qa > /tmp/rpm.txt
 
+          # rpm -qa 输出的是 NEVRA（name-version-release.arch），例如
+          #   openssl-devel-1.1.1f-15.p37.ky10.aarch64
+          # 包名里的 -devel 后面还跟着版本号，所以 `-devel$` 在这个格式上
+          # **匹配不到任何包** —— 「运行镜像不含开发包」这条守卫会完全失效。
+          # 必须用 --qf '%{NAME}\n' 单独取纯包名再断言。
+          docker run --rm --platform linux/arm64 \
+            --entrypoint rpm "$KY_IMAGE" -qa --qf '%{NAME}\n' > /tmp/rpm-names.txt
+
           echo "==> gcc-family packages in the image:"
-          grep -E '^(gcc|g\+\+|cpp|gfortran|binutils|make)' /tmp/rpm.txt || echo "(none)"
+          grep -E '^(gcc|g\+\+|cpp|gfortran|binutils|make)' /tmp/rpm-names.txt || echo "(none)"
 
           # 1) 编译工具链：包名精确匹配
-          bad="$(grep -E '^(gcc|g\+\+|cpp|gfortran|gcc-gfortran|binutils|make|cmake|automake|autoconf|libtool|pkgconf|pkgconf-m4|rpm-build|rpmdevtools|elfutils|redhat-rpm-config|systemd-devel|dbus-devel)' \
-                 /tmp/rpm.txt | grep -vE '^libgcc-[0-9]' || true)"
+          #
+          # 刻意**不在**黑名单里的两个包（首次构建时它们被误报成工具链）：
+          #
+          #   * `elfutils` —— 麒麟 **rpm 的硬依赖**。实测
+          #     rpm-libs-4.15.1-37.p02.se.01.ky10 的 requires 含
+          #       libdw.so.1(ELFUTILS_0.159)(64bit)
+          #       libelf.so.1()(64bit)
+          #       libelf.so.1(ELFUTILS_1.0)(64bit)
+          #     这些都由 elfutils provides。移除 elfutils 会让 rpm 本身失效 ——
+          #     连本步骤自己的 `rpm -qa` 都跑不起来。
+          #
+          #   * `pkgconf` —— pkg-config 的实现，实测只有 4 个 requires（纯 libc），
+          #     不含任何编译器。
+          #
+          # 但 `pkgconf-m4`（pkg-config 的 m4 宏文件）仍留在黑名单里，
+          # 任何 `*-devel` 也照旧会被下面第 2 条断言拦下 —— 真正的开发包
+          # 一个都跑不掉。
+          bad="$(grep -E '^(gcc|g\+\+|cpp|gfortran|gcc-gfortran|binutils|make|cmake|automake|autoconf|libtool|pkgconf-m4|rpm-build|rpmdevtools|redhat-rpm-config|systemd-devel|dbus-devel)' \
+                 /tmp/rpm-names.txt | grep -vE '^libgcc' || true)"
           # 2) 任何 -devel 结尾的包（头文件/静态库）
-          devel="$(grep -E -- '-devel$' /tmp/rpm.txt || true)"
+          devel="$(grep -E -- '-devel$' /tmp/rpm-names.txt || true)"
           if [ -n "$bad" ]; then
             echo "::error::compiler toolchain found in the runtime image: $bad"
             exit 1
