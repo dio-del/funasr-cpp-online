@@ -14,6 +14,7 @@
 
 用法：python3 src/websocket/docker/check-container-script.py [脚本路径]
 """
+import re
 import sys
 
 path = (sys.argv[1] if len(sys.argv) > 1
@@ -57,7 +58,10 @@ for n, line in enumerate(lines, 1):
         while block.rstrip().endswith('\\') and k + 1 < len(lines):
             k += 1
             block += ' ' + lines[k].strip()
-        if '>&2' not in block:
+        # 安全写法两种：重定向到 stderr（>&2），或者重定向到**文件**
+        # （`> /path/to/file`）—— 后者不会碰 stdout。
+        to_file = re.search(r'>\s*[^&\s]', block)
+        if '>&2' not in block and not to_file:
             out_bad.append((n, block))
 if out_bad:
     problems.append('写 stdout 的语句（会污染 tar 流）')

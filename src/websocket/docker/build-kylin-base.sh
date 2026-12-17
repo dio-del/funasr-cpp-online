@@ -21,11 +21,53 @@
 #   ARCH=aarch64 ./build-kylin-base.sh
 #   ARCH=x86_64  IMAGE=my-kylin:10-sp3 ./build-kylin-base.sh
 #
+#   运行时基座（精简 + 组件升级，交付用）：
+#   PACKAGE_SET=runtime FEDORA_RPM_DIR=$PWD/fedora-rpms \
+#     IMAGE=funasr-kylin-base:10-sp3 ./build-kylin-base.sh
+#
 # 可用环境变量：
 #   ARCH         目标架构：aarch64（默认）| x86_64 | loongarch64
 #   IMAGE        产出镜像名（默认 funasr-kylin-base:10-sp3）
 #   BOOTSTRAP    引导镜像（默认自动挑选，见下方「引导镜像的硬性要求」）
 #   REPO_ROOT    麒麟源根（默认官方 update.cs2c.com.cn）
+#   PACKAGE_SET  builder（默认）| runtime，见下方「两种包集合」
+#   FEDORA_RPM_DIR  runtime 模式下必填：放着 Fedora 44 的 glibc /
+#                   glibc-common / openssl-libs 三个 rpm 的宿主机目录
+#
+# ============================================================================
+# 两种包集合（PACKAGE_SET）
+#
+#   builder（默认，163 个包）
+#       带 dnf / python3 / rpm / gcc 依赖链的「完整」麒麟 rootfs，
+#       只用于 CI 里**编译**（编译基座必须与运行基座同为麒麟 ABI），
+#       不会被交付给客户。
+#
+#   runtime（约 44 个包，交付基座）
+#       只装运行期真正用到的包，并做两件事：
+#         1) **删除**用不到的组件 —— 它们本来就不装，所以安全扫描器
+#            根本看不到这些包：
+#              dnf / python3 / rpm    （包管理器，运行期不需要）
+#              krb5-libs              （只有 python3 的 libtirpc 需要）
+#              unbound-libs           （只有 rpm -> gnupg2 -> gnutls 需要）
+#              glibc-all-langpacks    （麒麟 glibc-common 已提供 glibc-langpack）
+#         2) **升级**留在运行期使用的组件 —— 麒麟 V10 SP3 源里没有更高
+#            版本，改用 Fedora 44 的同名 RPM 直接覆盖安装（rpm -U 会同时
+#            更新 rpmdb 记录）：
+#              glibc        2.28    -> 2.43     （扫描要求 >= 2.42）
+#              glibc-common 2.28    -> 2.43     （扫描要求 >= 2.39）
+#              openssl-libs 1.1.1f  -> 3.5.5    （扫描要求 [3.5.5,3.6.0)）
+#            兼容性依据（都实测过）：
+#              * 文件布局与麒麟的 usrmerge 一致（/usr/lib64/libc.so.6、
+#                /usr/lib/ld-linux-aarch64.so.1），覆盖后路径不变；
+#              * Fedora 的 libssl.so.3 只要求 GLIBC_2.17 符号
+#                （readelf -V 实测），麒麟的老二进制照样能加载它；
+#              * 依赖用 --nodeps 绕过：Fedora 的 requires 里有
+#                filesystem(unmerged-sbin-symlinks) 这类麒麟没有的 capability。
+#       注意：runtime 镜像里**没有 rpm 命令**（rpm 本身链 libcrypto.so.1.1，
+#       升级到 OpenSSL 3 后就跑不动了，且运行期用不到）。最终包清单写在
+#       /usr/share/kylin-packages.txt，/var/lib/rpm/Packages（bdb）也保留，
+#       供安全扫描器读取。
+# ============================================================================
 #
 # ============================================================================
 # !!! 引导镜像的硬性要求：rpmdb 后端必须与麒麟一致 !!!
@@ -55,6 +97,13 @@ IMAGE="${IMAGE:-funasr-kylin-base:10-sp3}"
 BOOTSTRAP="${BOOTSTRAP:-}"
 REPO_ROOT="${REPO_ROOT:-https://update.cs2c.com.cn/NS/V10/V10SP3/os/adv/lic}"
 RELEASEVER="10-SP3"
+PACKAGE_SET="${PACKAGE_SET:-builder}"
+FEDORA_RPM_DIR="${FEDORA_RPM_DIR:-}"
+
+# 覆盖用的 Fedora 44 RPM（版本号写死，便于审计；换版本时改这三行即可）。
+FEDORA_GLIBC_RPM="${FEDORA_GLIBC_RPM:-glibc-2.43-2.fc44.aarch64.rpm}"
+FEDORA_GLIBC_COMMON_RPM="${FEDORA_GLIBC_COMMON_RPM:-glibc-common-2.43-2.fc44.aarch64.rpm}"
+FEDORA_OPENSSL_RPM="${FEDORA_OPENSSL_RPM:-openssl-libs-3.5.5-1.fc44.aarch64.rpm}"
 
 # 引导镜像候选：全部是 rpm 4.15.1 + %_db_backend bdb + %_dbpath /var/lib/rpm。
 # 按顺序挑第一个能拉下来的；显式设置 BOOTSTRAP 时不启用候选列表。
@@ -71,10 +120,43 @@ case "$ARCH" in
   *) echo "错误: ARCH 只能是 aarch64 / x86_64 / loongarch64（当前: $ARCH）" >&2; exit 1 ;;
 esac
 
+case "$PACKAGE_SET" in
+  builder|runtime) ;;
+  *) echo "错误: PACKAGE_SET 只能是 builder / runtime（当前: $PACKAGE_SET）" >&2; exit 1 ;;
+esac
+
+if [ "$PACKAGE_SET" = "runtime" ]; then
+  if [ -z "$FEDORA_RPM_DIR" ]; then
+    echo "错误: PACKAGE_SET=runtime 需要 FEDORA_RPM_DIR（放 Fedora 44 三个 rpm 的目录）" >&2
+    exit 1
+  fi
+  if [ ! -d "$FEDORA_RPM_DIR" ]; then
+    echo "错误: FEDORA_RPM_DIR 不存在: $FEDORA_RPM_DIR" >&2
+    exit 1
+  fi
+  # 转成绝对路径 —— docker -v 只接受绝对路径
+  FEDORA_RPM_DIR="$(cd "$FEDORA_RPM_DIR" && pwd)"
+  for f in "$FEDORA_GLIBC_RPM" "$FEDORA_GLIBC_COMMON_RPM" "$FEDORA_OPENSSL_RPM"; do
+    if [ ! -f "$FEDORA_RPM_DIR/$f" ]; then
+      echo "错误: FEDORA_RPM_DIR 里缺少 $f" >&2
+      echo "      目录内容：" >&2
+      ls -1 "$FEDORA_RPM_DIR" >&2 || true
+      exit 1
+    fi
+  done
+fi
+
 echo "==> 构建参数"
-echo "    ARCH  = $ARCH"
-echo "    IMAGE = $IMAGE"
-echo "    源    = $REPO_ROOT/{base,updates}/$ARCH"
+echo "    ARCH        = $ARCH"
+echo "    IMAGE       = $IMAGE"
+echo "    PACKAGE_SET = $PACKAGE_SET"
+echo "    源          = $REPO_ROOT/{base,updates}/$ARCH"
+if [ "$PACKAGE_SET" = "runtime" ]; then
+  echo "    Fedora 覆盖 = $FEDORA_RPM_DIR"
+  echo "                  - $FEDORA_GLIBC_RPM"
+  echo "                  - $FEDORA_GLIBC_COMMON_RPM"
+  echo "                  - $FEDORA_OPENSSL_RPM"
+fi
 
 if [ -z "$BOOTSTRAP" ]; then
   echo "==> 选择引导镜像（要求 rpm 4.15.1 + %_db_backend=bdb + %_dbpath=/var/lib/rpm）"
@@ -123,10 +205,17 @@ echo "==> 在引导容器里安装麒麟包并打包 rootfs"
 #
 # 注意：**不要**用 "exec 1>&2" —— 那会把 stdout 整体指向 stderr，tar 也会
 # 跟着写进 stderr，管道给 docker import 的就成了垃圾（实测踩过）。
-docker run --rm \
+# 运行期基座要把 Fedora 的 rpm 挂进引导容器（只读）。
+DOCKER_ARGS=(--rm)
+if [ "$PACKAGE_SET" = "runtime" ]; then
+  DOCKER_ARGS+=(-v "$FEDORA_RPM_DIR:/fedora:ro")
+fi
+
+docker run "${DOCKER_ARGS[@]}" \
   "$BOOTSTRAP" \
   bash -euxo pipefail -c '
     REPO_ROOT="$1"; ARCH="$2"; RELEASEVER="$3"
+    PACKAGE_SET="$4"; GLIBC_RPM="$5"; GLIBC_COMMON_RPM="$6"; OPENSSL_RPM="$7"
     # stdout（fd 1）必须**只**留给最后的 tar 流。
     # 正确做法：所有日志逐条用 >&2 重定向。
 
@@ -222,37 +311,132 @@ EOF
     # （aarch64 上叫 kylin_aarch64.repo，x86_64 上叫 kylin_x86_64.repo），
     # 定义了 ks10-adv-os / ks10-adv-updates / ks10-adv-addons 三个源。
     # 显式列出它，保证成品镜像里一定有官方源配置。
-    dnf "${dnf_opts[@]}" install -y dnf bash coreutils kylin-gpg-keys kylin-repos >&2
+    if [ "$PACKAGE_SET" = "runtime" ]; then
+      # ---------------------------------------------------------------
+      # runtime：只装运行期真正用到的包（闭包约 44 个）
+      #
+      # 故意**不装**这些（它们都在安全扫描的问题清单里，且运行期用不到）：
+      #   dnf / python3 / rpm    —— 包管理器，运行期不需要
+      #   krb5-libs              —— 只有 python3 的 libtirpc 需要
+      #   unbound-libs           —— 只有 rpm -> gnupg2 -> gnutls 需要
+      #   glibc-all-langpacks    —— 麒麟的 glibc-common 已提供 glibc-langpack
+      #   gnupg2 / gnutls / curl / libcurl 等间接依赖同样不会进来
+      # 这些包在 rootfs 里**根本不存在**，扫描器自然扫不到 —— 这比装完再删
+      # 干净（装完再删容易残留孤儿文件）。
+      # ---------------------------------------------------------------
+      # 第一批：让 rootfs 里先有 shell + 官方 GPG 公钥 + 官方 repo 文件，
+      # 后续事务的 %post 才有东西可用（与 builder 模式同理）。
+      dnf "${dnf_opts[@]}" install -y bash coreutils kylin-gpg-keys kylin-repos >&2
 
-    dnf "${dnf_opts[@]}" install -y \
-          kylin-release \
-          kylin-repos \
-          bash \
-          coreutils \
-          diffutils \
-          findutils \
-          gawk \
-          grep \
-          gzip \
-          sed \
-          tar \
-          which \
-          util-linux \
-          filesystem \
-          setup \
-          basesystem \
-          glibc \
-          glibc-all-langpacks \
-          rpm \
-          dnf \
-          dnf-plugins-core \
-          python3 \
-          openssl-libs \
-          ca-certificates \
-          libstdc++ \
-          libgcc \
-          tzdata \
-          ncurses >&2
+      dnf "${dnf_opts[@]}" install -y \
+            kylin-release \
+            bash \
+            coreutils \
+            grep \
+            sed \
+            gzip \
+            tar \
+            filesystem \
+            setup \
+            basesystem \
+            glibc \
+            glibc-common \
+            libstdc++ \
+            libgcc \
+            openssl-libs \
+            ca-certificates \
+            alsa-lib \
+            tzdata >&2
+    else
+      dnf "${dnf_opts[@]}" install -y dnf bash coreutils kylin-gpg-keys kylin-repos >&2
+
+      dnf "${dnf_opts[@]}" install -y \
+            kylin-release \
+            kylin-repos \
+            bash \
+            coreutils \
+            diffutils \
+            findutils \
+            gawk \
+            grep \
+            gzip \
+            sed \
+            tar \
+            which \
+            util-linux \
+            filesystem \
+            setup \
+            basesystem \
+            glibc \
+            glibc-all-langpacks \
+            rpm \
+            dnf \
+            dnf-plugins-core \
+            python3 \
+            openssl-libs \
+            ca-certificates \
+            libstdc++ \
+            libgcc \
+            tzdata \
+            ncurses >&2
+    fi
+
+    # ---------------------------------------------------------------------
+    # runtime：用 Fedora 44 的 RPM 覆盖升级 glibc / glibc-common / openssl-libs
+    #
+    # 麒麟 V10 SP3 的 base + updates 两个通道里，这几个包已经是最新的了
+    # （实测过全部元数据），只能从别的发行版取。选 Fedora 44 是因为它同时
+    # 满足 7 个扫描发现里的全部版本区间：
+    #     glibc        2.43   >= 2.42
+    #     glibc-common 2.43   >= 2.39
+    #     openssl-libs 3.5.5  落在 [3.5.5,3.6.0)
+    # （Fedora 43 的 openssl 是 3.5.1，低于门槛；45 是 4.0.3，太激进。）
+    #
+    # rpm -U 走的是引导容器自带的 rpm 4.15.1（bdb 后端，与麒麟一致），
+    # 所以 rpmdb 的格式/路径不变，只是记录被更新成新版本。
+    # --nodeps 是必须的：Fedora 的 requires 里有 filesystem(unmerged-sbin-
+    # symlinks) 这类麒麟没有的 capability，而麒麟是 usrmerge 布局，
+    # 实际文件路径完全对得上（/usr/lib64/libc.so.6、/usr/lib/ld-*.so.1）。
+    # --oldpackage **也必须有**：麒麟的 openssl-libs 带 epoch 1
+    # （1:1.1.1f-15.p37.ky10），Fedora 的 epoch 是 0（3.5.5-1.fc44）——
+    # 不写这个开关 rpm 会认为 "3.5.5 比 1:1.1.1f 旧"，直接拒绝安装。
+    # ---------------------------------------------------------------------
+    if [ "$PACKAGE_SET" = "runtime" ]; then
+      echo "==> Fedora 44 覆盖安装 glibc / glibc-common / openssl-libs" >&2
+      echo "    ${GLIBC_RPM} -> ${GLIBC_COMMON_RPM} + ${OPENSSL_RPM}" >&2
+
+      # 麒麟的 glibc 包带 /etc/nsswitch.conf，Fedora 的 glibc 不带 ——
+      # rpm -U 会把前者删掉。丢了它 glibc 会退回 files dns 默认值（能用），
+      # 但没必要丢配置，先备份再还原。
+      if [ -f /out/etc/nsswitch.conf ]; then
+        cp -a /out/etc/nsswitch.conf /tmp/nsswitch.conf.keep
+      fi
+
+      rpm --root=/out -U --oldpackage --nodeps --replacefiles --noscripts --nosignature \
+        "/fedora/${GLIBC_RPM}" "/fedora/${GLIBC_COMMON_RPM}" "/fedora/${OPENSSL_RPM}" >&2
+
+      if [ -f /tmp/nsswitch.conf.keep ]; then
+        cp -a /tmp/nsswitch.conf.keep /out/etc/nsswitch.conf
+      fi
+      rm -f /tmp/nsswitch.conf.keep
+
+      # 用**新** glibc 的 ldconfig 重建 /etc/ld.so.cache，
+      # 否则缓存里还是指向 libc-2.28.so 的旧路径。
+      LDCONFIG_REL=""
+      for c in /usr/bin/ldconfig /usr/sbin/ldconfig; do
+        if [ -x "/out${c}" ]; then LDCONFIG_REL="$c"; break; fi
+      done
+      if [ -z "$LDCONFIG_REL" ]; then
+        echo "错误: rootfs 里找不到 ldconfig，无法重建 ld.so.cache" >&2
+        exit 1
+      fi
+      echo "==> 重建 ld.so.cache: chroot /out ${LDCONFIG_REL}" >&2
+      chroot /out "$LDCONFIG_REL" >&2
+
+      echo "==> 覆盖后的 glibc / OpenSSL（chroot 内实测）" >&2
+      chroot /out /usr/bin/ldd --version 2>&1 | head -1 >&2
+      ls -l /out/usr/lib64/libssl.so.3* /out/usr/lib64/libcrypto.so.3* >&2
+    fi
 
     # dnf --installroot 会把宿主 /etc/resolv.conf 之类的痕迹留在 rootfs 里，
     # 这里清干净，让导出的 rootfs 只含麒麟自己的内容。
@@ -312,31 +496,55 @@ EOF
     # 注意 sed 的正则要写成 `[[:space:]]\+`（至少一个空白）—— 否则
     # `%_dbpath_rebuild` 这一行也会被 `^%_dbpath` 误匹配。
     # ---------------------------------------------------------------------
-    echo "==> 校验 rpmdb 格式与麒麟 rpm 的期望一致" >&2
-    KY_BE="$(sed -n "s/^%_db_backend[[:space:]]\+//p" /out/usr/lib/rpm/macros 2>/dev/null | tail -1)"
-    KY_BP="$(sed -n "s/^%_dbpath[[:space:]]\+//p" /out/usr/lib/rpm/macros 2>/dev/null | tail -1)"
-    KY_BP="$(printf "%s" "$KY_BP" | sed "s|%{_var}|/var|g")"
-    echo "    麒麟 rpm 期望: %_db_backend=${KY_BE:-?}  %_dbpath=${KY_BP:-?}" >&2
-    case "${KY_BE}" in
-      bdb)    KY_WANT="${KY_BP}/Packages";     KY_FORBID="${KY_BP}/rpmdb.sqlite" ;;
-      ndb)    KY_WANT="${KY_BP}/Packages.db";  KY_FORBID="" ;;
-      sqlite) KY_WANT="${KY_BP}/rpmdb.sqlite"; KY_FORBID="" ;;
-      *) echo "错误: 读不出麒麟的 %_db_backend（当前值: ${KY_BE:-空}）" >&2; exit 1 ;;
-    esac
-    if [ ! -f "/out${KY_WANT}" ]; then
-      echo "错误: rootfs 里没有麒麟期望的 rpmdb 文件 /out${KY_WANT}" >&2
-      echo "      实际 dbpath 内容：" >&2
-      ls -la "/out${KY_BP}" >&2 || echo "      （/out${KY_BP} 不存在）" >&2
-      exit 1
-    fi
-    echo "    OK: /out${KY_WANT} 存在" >&2
-    if [ -n "$KY_FORBID" ] && [ -f "/out${KY_FORBID}" ]; then
-      echo "错误: rootfs 里存在与麒麟不兼容的 rpmdb 文件 /out${KY_FORBID}" >&2
-      exit 1
+    if [ "$PACKAGE_SET" = "runtime" ]; then
+      # runtime 模式里**没有 rpm 包**（运行期用不到，且 rpm 自身链
+      # libcrypto.so.1.1，升级到 OpenSSL 3 后就跑不动了），因此
+      # /out/usr/lib/rpm/macros 不存在，读不出 %_db_backend。
+      # 这里退一步只校验 bdb 的库文件还在 —— 安全扫描器读的就是它。
+      if [ ! -f /out/var/lib/rpm/Packages ]; then
+        echo "错误: runtime rootfs 里没有 /var/lib/rpm/Packages（rpmdb 缺失）" >&2
+        ls -la /out/var/lib/rpm >&2 || true
+        exit 1
+      fi
+      echo "    OK: /out/var/lib/rpm/Packages 存在（bdb，供安全扫描读取）" >&2
+    else
+      echo "==> 校验 rpmdb 格式与麒麟 rpm 的期望一致" >&2
+      KY_BE="$(sed -n "s/^%_db_backend[[:space:]]\+//p" /out/usr/lib/rpm/macros 2>/dev/null | tail -1)"
+      KY_BP="$(sed -n "s/^%_dbpath[[:space:]]\+//p" /out/usr/lib/rpm/macros 2>/dev/null | tail -1)"
+      KY_BP="$(printf "%s" "$KY_BP" | sed "s|%{_var}|/var|g")"
+      echo "    麒麟 rpm 期望: %_db_backend=${KY_BE:-?}  %_dbpath=${KY_BP:-?}" >&2
+      case "${KY_BE}" in
+        bdb)    KY_WANT="${KY_BP}/Packages";     KY_FORBID="${KY_BP}/rpmdb.sqlite" ;;
+        ndb)    KY_WANT="${KY_BP}/Packages.db";  KY_FORBID="" ;;
+        sqlite) KY_WANT="${KY_BP}/rpmdb.sqlite"; KY_FORBID="" ;;
+        *) echo "错误: 读不出麒麟的 %_db_backend（当前值: ${KY_BE:-空}）" >&2; exit 1 ;;
+      esac
+      if [ ! -f "/out${KY_WANT}" ]; then
+        echo "错误: rootfs 里没有麒麟期望的 rpmdb 文件 /out${KY_WANT}" >&2
+        echo "      实际 dbpath 内容：" >&2
+        ls -la "/out${KY_BP}" >&2 || echo "      （/out${KY_BP} 不存在）" >&2
+        exit 1
+      fi
+      echo "    OK: /out${KY_WANT} 存在" >&2
+      if [ -n "$KY_FORBID" ] && [ -f "/out${KY_FORBID}" ]; then
+        echo "错误: rootfs 里存在与麒麟不兼容的 rpmdb 文件 /out${KY_FORBID}" >&2
+        exit 1
+      fi
     fi
 
     echo "==> rootfs 中的关键包：" >&2
-    rpm --root=/out -qa | sort | grep -E "^(glibc|gcc|libstdc|openssl-libs|kylin-release|kylin-gpg-keys|kylin-repos|bash|coreutils|rpm|dnf)-" >&2 || true
+    rpm --root=/out -qa | sort | grep -E "^(glibc|gcc|libstdc|openssl-libs|kylin-release|kylin-gpg-keys|kylin-repos|bash|coreutils|rpm|dnf|alsa-lib)-" >&2 || true
+
+    # ---------------------------------------------------------------------
+    # 把最终包清单写进镜像
+    #
+    # runtime 镜像里没有 rpm 命令，CI 的冒烟测试、交付方审计、SBOM 都靠这份
+    # 清单（每行 NAME-VERSION-RELEASE.ARCH）。引导容器里的 rpm 可以直接读
+    # /out 的 rpmdb，所以这里不受影响。
+    # ---------------------------------------------------------------------
+    mkdir -p /out/usr/share
+    rpm --root=/out -qa --qf "%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\n" > /out/usr/share/kylin-packages.txt
+    echo "==> 包清单已写入 /usr/share/kylin-packages.txt（$(wc -l < /out/usr/share/kylin-packages.txt) 行）" >&2
 
     # --- 把 rootfs 打成 tar 流输出 ---
     #
@@ -365,6 +573,7 @@ EOF
       chroot /out /usr/bin/tar --numeric-owner --owner=0 --group=0 -cf - -C / .
     fi
   ' _ "$REPO_ROOT" "$ARCH" "$RELEASEVER" \
+      "$PACKAGE_SET" "$FEDORA_GLIBC_RPM" "$FEDORA_GLIBC_COMMON_RPM" "$FEDORA_OPENSSL_RPM" \
   > "$TARTMP"
 
 # 容器退出码非 0（dnf 失败等）时 tar 是不完整的 —— 必须在这里就挡住，
@@ -388,35 +597,67 @@ docker import \
 # 事后校验：镜像里必须确实是麒麟
 # ---------------------------------------------------------------------------
 echo "==> 校验导入后的镜像"
-docker run --rm "$IMAGE" /bin/sh -c '
-  set -e
-  echo "--- /etc/os-release ---"
-  cat /etc/os-release
-  echo "--- rpmdb ---"
-  echo "    rpm      = $(rpm --version)"
-  echo "    backend  = $(rpm --eval "%{_db_backend}")"
-  echo "    dbpath   = $(rpm --eval "%{_dbpath}")"
-  ls -la "$(rpm --eval "%{_dbpath}")" 2>/dev/null | head -20 || true
-  echo "--- 关键包 ---"
-  if ! rpm -q glibc libstdc++ openssl-libs kylin-release kylin-gpg-keys; then
-    echo >&2
-    echo "错误: 镜像里的 rpmdb 读不出已安装的包。" >&2
-    echo "      多半是引导镜像的 rpmdb 后端与麒麟 rpm 4.15.1 不兼容" >&2
-    echo "      （麒麟要求 %_db_backend=bdb + %_dbpath=/var/lib/rpm）。" >&2
-    echo "      请确认 BOOTSTRAP 用的是 openEuler 20.03-LTS 系列。" >&2
-    exit 1
-  fi
-  echo "--- glibc 版本 ---"
-  ldd --version | head -1
-  echo "--- /bin/bash 可用性 ---"
-  /bin/bash -c "echo bash ok"
-  echo "--- 官方 repo 文件与 GPG key ---"
-  ls -1 /etc/yum.repos.d/ 2>/dev/null || true
-  ls -1 /etc/pki/rpm-gpg/ 2>/dev/null || true
-'
+if [ "$PACKAGE_SET" = "runtime" ]; then
+  # runtime 镜像里**没有 rpm**，所以校验全部走文件与 chroot 实测。
+  docker run --rm "$IMAGE" /bin/sh -c '
+    set -e
+    echo "--- /etc/os-release ---"
+    cat /etc/os-release
+    echo "--- glibc 版本（应为 2.43）---"
+    ldd --version | head -1
+    echo "--- OpenSSL 3 共享库 ---"
+    ls -l /usr/lib64/libssl.so.3* /usr/lib64/libcrypto.so.3*
+    if [ -e /usr/lib64/libssl.so.1.1 ] || [ -e /usr/lib64/libcrypto.so.1.1 ]; then
+      echo "错误: 镜像里仍残留 OpenSSL 1.1 共享库" >&2
+      exit 1
+    fi
+    echo "--- /bin/bash 可用性 ---"
+    /bin/bash -c "echo bash ok"
+    echo "--- 包清单（/usr/share/kylin-packages.txt）---"
+    head -5 /usr/share/kylin-packages.txt
+    echo "    ... 共 $(wc -l < /usr/share/kylin-packages.txt) 个包"
+    echo "--- 关键包 ---"
+    grep -E "^(glibc|glibc-common|openssl-libs|libstdc\+\+|libgcc|kylin-release|alsa-lib)-" \
+      /usr/share/kylin-packages.txt
+    echo "--- 已删除的组件（应为空）---"
+    grep -E "^(python3|dnf|rpm|unbound-libs|krb5-libs|glibc-all-langpacks)-" \
+      /usr/share/kylin-packages.txt && {
+      echo "错误: 仍有应删除的组件留在镜像里" >&2; exit 1; } || echo "    (无)"
+    echo "--- 官方 repo 文件与 GPG key ---"
+    ls -1 /etc/yum.repos.d/ 2>/dev/null || true
+    ls -1 /etc/pki/rpm-gpg/ 2>/dev/null || true
+  '
+else
+  docker run --rm "$IMAGE" /bin/sh -c '
+    set -e
+    echo "--- /etc/os-release ---"
+    cat /etc/os-release
+    echo "--- rpmdb ---"
+    echo "    rpm      = $(rpm --version)"
+    echo "    backend  = $(rpm --eval "%{_db_backend}")"
+    echo "    dbpath   = $(rpm --eval "%{_dbpath}")"
+    ls -la "$(rpm --eval "%{_dbpath}")" 2>/dev/null | head -20 || true
+    echo "--- 关键包 ---"
+    if ! rpm -q glibc libstdc++ openssl-libs kylin-release kylin-gpg-keys; then
+      echo >&2
+      echo "错误: 镜像里的 rpmdb 读不出已安装的包。" >&2
+      echo "      多半是引导镜像的 rpmdb 后端与麒麟 rpm 4.15.1 不兼容" >&2
+      echo "      （麒麟要求 %_db_backend=bdb + %_dbpath=/var/lib/rpm）。" >&2
+      echo "      请确认 BOOTSTRAP 用的是 openEuler 20.03-LTS 系列。" >&2
+      exit 1
+    fi
+    echo "--- glibc 版本 ---"
+    ldd --version | head -1
+    echo "--- /bin/bash 可用性 ---"
+    /bin/bash -c "echo bash ok"
+    echo "--- 官方 repo 文件与 GPG key ---"
+    ls -1 /etc/yum.repos.d/ 2>/dev/null || true
+    ls -1 /etc/pki/rpm-gpg/ 2>/dev/null || true
+  '
+fi
 
 echo
-echo "✅ 完成。基础镜像：$IMAGE"
+echo "✅ 完成。基础镜像：$IMAGE（PACKAGE_SET=$PACKAGE_SET）"
 echo "   下一步可以构建应用镜像："
 echo "     docker build -f src/websocket/docker/Dockerfile.kylin \\"
 echo "       --build-arg BASE_IMAGE=$IMAGE \\"

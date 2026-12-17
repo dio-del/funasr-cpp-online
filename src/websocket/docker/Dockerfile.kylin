@@ -1,195 +1,99 @@
 # FunASR C++ WebSocket Server — 国产化（银河麒麟 V10 SP3）Docker Image
 #
-# 国产化基座：银河麒麟高级服务器操作系统 V10 SP3
-#   - RPM 系（dnf/yum），RHEL8 兼容
-#   - glibc 2.28
-#   - gcc / libstdc++ 7.3.0  -> 最高 GLIBCXX_3.4.24
-#   - OpenSSL 1.1.1f（SONAME libssl.so.1.1）
-# 目标架构：aarch64（鲲鹏 / 飞腾）；x86_64（海光 / 兆芯）同样适用。
+# 国产化基座：银河麒麟高级服务器操作系统 V10 SP3（aarch64 / 鲲鹏·飞腾）
 #
-# 与 Dockerfile（Ubuntu 版）的关键差异：
-#   1. 基础镜像不是公开镜像 —— 麒麟容器镜像在 Docker Hub 上
-#      返回 403（受限访问，需华为云账号），所以用 build-kylin-base.sh 从麒麟
-#      官方 yum 源自建 rootfs 产出基础镜像，通过 BASE_IMAGE 传入。
-#   2. **不使用自定义编译的 OpenSSL 3.6.1**。麒麟自带 OpenSSL 1.1.1f，SONAME
-#      是 libssl.so.1.1，与 OpenSSL 3.x 的 libssl.so.3 完全不同 —— 照搬
-#      Ubuntu 那套「拷贝 libssl.so.3 覆盖系统库」的做法在这里不成立。
-#      改为直接用发行版的 openssl-libs 1.1.1f（麒麟持续维护、已打 p37 补丁），
-#      二进制在麒麟内编译时链的就是 libssl.so.1.1，运行期自然对上。
-#      → 好处：不需要 builder 阶段，Dockerfile 简化为 base + runtime 两阶段。
-#      → 兼容性已核实：TLS 来自 websocketpp 0.8.2，只用到 SSL_set_tlsext_host_name
-#        （OpenSSL 1.0.2+ 就有），且 Ubuntu 那条流水线本来就用 OpenSSL 3.0.x
-#        编过，1.1.1f 只会更宽松。
+# 基础镜像由 src/websocket/docker/build-kylin-base.sh 的
+# **PACKAGE_SET=runtime** 模式产出（funasr-kylin-base:10-sp3），它做两件事：
+#
+#   1. 删除运行期用不到的组件（这些包根本不会被安装，扫描器自然扫不到）：
+#        dnf / python3 / rpm      —— 包管理器
+#        krb5-libs                —— 只有 python3 的 libtirpc 需要
+#        unbound-libs             —— 只有 rpm -> gnupg2 -> gnutls 需要
+#        glibc-all-langpacks      —— 麒麟 glibc-common 已提供 glibc-langpack
+#
+#   2. 升级留在运行期使用的组件（麒麟 V10 SP3 源里没有更高版本，
+#      改用 Fedora 44 的同名 RPM 覆盖安装，rpm -U 同时更新 rpmdb 记录）：
+#        glibc        2.28    -> 2.43     （扫描要求 >= 2.42）
+#        glibc-common 2.28    -> 2.43     （扫描要求 >= 2.39）
+#        openssl-libs 1.1.1f  -> 3.5.5    （扫描要求 [3.5.5,3.6.0)）
+#
+# 因此本镜像里的情况是：
+#   * glibc 2.43、libstdc++ 7.3.0（GLIBCXX_3.4.24）、OpenSSL 3.5.5
+#     —— OpenSSL 的 SONAME 是 **libssl.so.3 / libcrypto.so.3**，
+#        不再是麒麟自带的 libssl.so.1.1。
+#   * 没有 dnf / rpm / python3 —— 运行期用不到，且 rpm 自身链
+#     libcrypto.so.1.1，升级到 OpenSSL 3 之后它本来也跑不动了。
+#     最终包清单在 /usr/share/kylin-packages.txt，
+#     /var/lib/rpm/Packages（bdb）保留给安全扫描器读取。
 #
 # ============================================================================
-# !!! 关键约束：本项目的二进制必须在与 runtime 相同的基座内编译 !!!
+# !!! 关键约束：二进制必须在麒麟 ABI 内编译，且链接 libssl.so.3 !!!
 #
-# Ubuntu 24.04 (glibc 2.39 / GCC 13.3) 编出的二进制需要
-#   GLIBC_2.34  +  GLIBCXX_3.4.32
-# 麒麟 V10 SP3 是 glibc 2.28 / libstdc++ 7.3.0（最高 GLIBCXX_3.4.24），
-# 直接 COPY 进去会在启动时报：
-#   /workspace/funasr-wss-server-2pass: /lib64/libc.so.6: version `GLIBC_2.34' not found
-#   /workspace/funasr-wss-server-2pass: /lib64/libstdc++.so.6: version `GLIBCXX_3.4.32' not found
+# 二进制在 build-kylin-base.sh 的 **PACKAGE_SET=builder** 镜像
+# （funasr-kylin-builder:10-sp3，带 gcc/g++ 7.3.0 与 dnf）里编译，
+# 编译时链接的是从 Fedora 44 取来的 OpenSSL 3.5.5（解包到 /opt/ssl3），
+# 所以产物的 DT_NEEDED 是 libssl.so.3，与本镜像里的 openssl-libs 对上。
+#
+# 之所以不在 Ubuntu(glibc 2.39 / GCC 13.3) 里编：
+#   Ubuntu 24.04 编出的产物需要 GLIBC_2.34 + GLIBCXX_3.4.32，
+#   而麒麟的 libstdc++ 7.3.0 最高只有 GLIBCXX_3.4.24，进镜像会启动失败：
+#     /workspace/funasr-wss-server-2pass: /lib64/libstdc++.so.6:
+#         version `GLIBCXX_3.4.32' not found
 #
 # 预编译的第三方库不受影响（实测）：
 #   onnxruntime-linux-aarch64-1.17.1 -> GLIBC_2.16 / GLIBCXX_3.4.19
-#   （GLIBCXX_3.4.19 <= 3.4.24，麒麟的 libstdc++ 能满足）
-#
-# 因此 CI 的 build-image-kylin job 已在麒麟基础镜像内完成编译。
+#   Fedora 44 的 libssl.so.3 只要求 GLIBC_2.17（readelf -V 实测）
 # ============================================================================
 #
 # 构建上下文必须包含：
 #   Dockerfile.kylin
-#   funasr-wss-server-2pass          # 来自麒麟基础镜像内的编译产物
+#   funasr-wss-server-2pass          # 来自麒麟 builder 镜像内的编译产物
 #   funasr-build/                    # 同上，libfunasr.so / glog / gflags / fst 等
 #   onnxruntime-arm64/               # ONNX Runtime aarch64 预编译
 
-# ============================================================
-# base: 基础镜像 + 麒麟 dnf 源
-# ============================================================
-# BASE_IMAGE 默认指向 build-kylin-base.sh 的产物。
-# 若贵方已有可用的麒麟基础镜像（例如华为云 SWR 上授权的 ddn-kylin/kylin），
-# 直接 --build-arg BASE_IMAGE=<你们的镜像> 覆盖即可，无需改本文件。
 ARG BASE_IMAGE=funasr-kylin-base:10-sp3
-FROM ${BASE_IMAGE} AS base
+
+# ============================================================
+# runtime -- 最终发布镜像（基座里已经没有 dnf/rpm，本文件不再装任何包）
+# ============================================================
+FROM ${BASE_IMAGE} AS runtime
 
 ARG TARGETARCH
-ARG KY_REPO_ROOT=https://update.cs2c.com.cn/NS/V10/V10SP3/os/adv/lic
-ARG KY_RELEASEVER=10-SP3
 
 ENV TZ=Asia/Shanghai \
     LANG=C.UTF-8 \
     PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-# 用麒麟官方源重写 dnf repo。
-#
-# base/ 与 updates/ 两个仓库对应麒麟的 base 与增量更新通道。
-# 这里直接展开架构（不依赖 dnf 的 $basearch 变量），让 repo 文件内容完全确定。
-#
-# NOTE: 优先使用**麒麟官方 repo 文件**（由基础镜像里的 kylin-repos 包提供，
-#   aarch64 上叫 kylin_aarch64.repo），它是 gpgcheck=1 + gpgkey=file:///etc/
-#   pki/rpm-gpg/RPM-GPG-KEY-kylin；对应的官方公钥已随 kylin-gpg-keys 包装进
-#   镜像，所以签名校验可以正常自举 —— 交付物本身带完整性校验。
-#   只有在官方 repo 文件缺失、或官方元数据拉取失败时，才回退到自建源
-#   （gpgcheck=0）。base/ 与 updates/ 两个仓库对应麒麟的 base 与增量更新通道。
-RUN set -eu; \
-    case "$(uname -m)" in \
-      aarch64) KYARCH=aarch64 ;; \
-      x86_64)  KYARCH=x86_64 ;; \
-      *)       KYARCH="$(uname -m)" ;; \
-    esac; \
-    echo "Kylin repo arch: ${KYARCH}"; \
-    mkdir -p /etc/yum.repos.d; \
-    write_fallback() { \
-      rm -f /etc/yum.repos.d/*.repo; \
-      { \
-        echo "[kylin-base]"; \
-        echo "name=Kylin V10 SP3 - base"; \
-        echo "baseurl=${KY_REPO_ROOT}/base/${KYARCH}/"; \
-        echo "enabled=1"; \
-        echo "gpgcheck=0"; \
-        echo "priority=5"; \
-        echo "skip_if_unavailable=1"; \
-        echo; \
-        echo "[kylin-updates]"; \
-        echo "name=Kylin V10 SP3 - updates"; \
-        echo "baseurl=${KY_REPO_ROOT}/updates/${KYARCH}/"; \
-        echo "enabled=1"; \
-        echo "gpgcheck=0"; \
-        echo "priority=5"; \
-        echo "skip_if_unavailable=1"; \
-      } > /etc/yum.repos.d/kylin.repo; \
-    }; \
-    if ls /etc/yum.repos.d/kylin_*.repo >/dev/null 2>&1; then \
-      echo "==> 使用麒麟官方源（gpgcheck=1，官方公钥已内置）"; \
-      cat /etc/yum.repos.d/kylin_*.repo; \
-    else \
-      echo "==> 镜像内无麒麟官方 repo 文件，使用自建源（gpgcheck=0）"; \
-      write_fallback; \
-      cat /etc/yum.repos.d/kylin.repo; \
-    fi; \
-    dnf clean all
-
-# ============================================================
-# runtime -- 最终发布镜像，不含编译工具链
-# ============================================================
-FROM base AS runtime
-
-ARG TARGETARCH
-# 回退自建源时要用；base 阶段的 ARG 不会跨 stage 继承，必须重新声明。
-ARG KY_REPO_ROOT=https://update.cs2c.com.cn/NS/V10/V10SP3/os/adv/lic
 WORKDIR /workspace
 
-# 运行时包（不含编译器）：
-#   libstdc++      -> libstdc++.so.6（二进制 + libonnxruntime.so 需要）
-#   libgcc         -> libgcc_s.so.1（libonnxruntime.so 的 DT_NEEDED）
-#   openssl-libs   -> libssl.so.1.1 / libcrypto.so.1.1（websocketpp 的 TLS 后端）
-#   alsa-lib       -> 本地构建可能启用 portaudio（CI 用 -DENABLE_PORTAUDIO=OFF）
-#   ca-certificates-> 系统 CA 信任库（noarch 包）
-#
-# NOTE: libgcc 是 libstdc++ 的硬依赖，只提供 libgcc_s.so.1 这类运行时文件，
-#       不含编译器，无法也不应移除。
-#
-# NOTE: 刻意**不装** ffmpeg / openblas —— 二者都没被二进制链接
-#   （ENABLE_FFMPEG 默认 OFF；ORT 与 EXTRA_LIBS 均不含 BLAS），
-#   而它们会拖进大量无关依赖（麒麟的 ffmpeg 会拖进含图形栈的大量包，
-#   openblas 会反向依赖 openblas-devel）。实测本镜像的运行时闭包仅 42 个包。
-#
-# NOTE: 刻意**不装** diffutils —— 本文件的所有比对都用 sha256sum（coreutils）。
-#   但基础镜像里已带 diffutils（base image 构建时装的），cmp 可用；
-#   这一条是「不额外引入」，不是「禁用」。
-#
-# NOTE: 不编译自定义 OpenSSL 3.6.1 —— 麒麟自带 1.1.1f（libssl.so.1.1），
-#       与 OpenSSL 3.x 的 libssl.so.3 是不同的 SONAME，覆盖策略不成立。
-#       二进制在麒麟内编译时链的就是 libssl.so.1.1，运行期自然对上。
-# 其中 alsa-lib **基础镜像里没有**（build-kylin-base.sh 没装它），所以这一步会
-# 真正下载并做 GPG 签名校验 —— 官方源是 gpgcheck=1，签名或元数据出问题就会硬失败。
-# 因此这里和 CI 的编译步骤一样兜一层回退：官方源失败就改用自建源（gpgcheck=0）重试。
+# 断言基座把该带的都带上了、不该带的都没带。
+# 注意：基座里**没有 rpm / dnf**，所以这里的检查全部走文件与包清单
+# （/usr/share/kylin-packages.txt 由 build-kylin-base.sh 在构建时写好）。
 RUN set -eu; \
-    PKGS="ca-certificates libstdc++ libgcc openssl-libs alsa-lib"; \
-    if ! dnf install -y --setopt=install_weak_deps=False $PKGS; then \
-      echo "==> 官方源（gpgcheck=1）安装失败，回退到自建源（gpgcheck=0）重试"; \
-      case "$(uname -m)" in \
-        aarch64) KYARCH=aarch64 ;; \
-        x86_64)  KYARCH=x86_64 ;; \
-        *)       KYARCH="$(uname -m)" ;; \
-      esac; \
-      rm -f /etc/yum.repos.d/*.repo; \
-      { \
-        echo "[kylin-base]"; \
-        echo "name=Kylin V10 SP3 - base"; \
-        echo "baseurl=${KY_REPO_ROOT}/base/${KYARCH}/"; \
-        echo "enabled=1"; \
-        echo "gpgcheck=0"; \
-        echo "priority=5"; \
-        echo "skip_if_unavailable=1"; \
-        echo; \
-        echo "[kylin-updates]"; \
-        echo "name=Kylin V10 SP3 - updates"; \
-        echo "baseurl=${KY_REPO_ROOT}/updates/${KYARCH}/"; \
-        echo "enabled=1"; \
-        echo "gpgcheck=0"; \
-        echo "priority=5"; \
-        echo "skip_if_unavailable=1"; \
-      } > /etc/yum.repos.d/kylin.repo; \
-      dnf clean all; \
-      dnf install -y --setopt=install_weak_deps=False $PKGS; \
-    fi; \
-    dnf clean all; \
-    rm -rf /var/cache/dnf
-
-# 断言运行时依赖确实就位，且没有把开发包/编译器拖进来。
-RUN set -eu; \
-    for so in libstdc++.so.6 libgcc_s.so.1 libssl.so.1.1 libcrypto.so.1.1; do \
+    for so in libstdc++.so.6 libgcc_s.so.1 libssl.so.3 libcrypto.so.3; do \
       found=0; \
       for d in /usr/lib64 /usr/lib /lib64 /lib; do \
         if [ -e "$d/$so" ]; then echo "$so -> $d/$so"; found=1; break; fi; \
       done; \
       if [ "$found" = 0 ]; then echo "ERROR: missing runtime library $so"; exit 1; fi; \
     done; \
-    echo "=== glibc / libstdc++ ==="; \
+    if [ -e /usr/lib64/libssl.so.1.1 ] || [ -e /usr/lib64/libcrypto.so.1.1 ]; then \
+      echo "ERROR: OpenSSL 1.1 共享库仍残留在镜像里"; exit 1; \
+    fi; \
+    if [ ! -f /usr/share/kylin-packages.txt ]; then \
+      echo "ERROR: 缺少包清单 /usr/share/kylin-packages.txt"; exit 1; \
+    fi; \
+    echo "=== glibc / 关键包 ==="; \
     ldd --version | head -1; \
-    rpm -q libstdc++ openssl-libs glibc
+    grep -E '^(glibc|glibc-common|openssl-libs|libstdc\+\+|libgcc|alsa-lib)-' \
+      /usr/share/kylin-packages.txt; \
+    if grep -qE '^(python3|dnf|rpm|unbound-libs|krb5-libs|glibc-all-langpacks)-' \
+         /usr/share/kylin-packages.txt; then \
+      echo "ERROR: 基座里仍有应删除的组件"; \
+      grep -E '^(python3|dnf|rpm|unbound-libs|krb5-libs|glibc-all-langpacks)-' \
+        /usr/share/kylin-packages.txt; \
+      exit 1; \
+    fi
 
 # ============================================================
 # 拷贝构建产物

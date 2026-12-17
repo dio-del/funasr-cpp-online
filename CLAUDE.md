@@ -159,11 +159,12 @@ openssl-3.6.1.tar.gz
 |---|---|---|
 | 基础镜像 | `ubuntu:26.04`（公开） | **需自建**（见下），或用贵方授权的 SWR 镜像 |
 | 发行版版本 | 26.04 | V10 SP3 |
-| glibc | 2.39 | **2.28** |
+| glibc | 2.39 | **2.28 → 覆盖升级为 2.43**（Fedora 44，安全扫描整改） |
 | gcc / libstdc++ | 13.3 → `GLIBCXX_3.4.32` | **7.3.0 → `GLIBCXX_3.4.24`** |
-| OpenSSL | 自编 3.6.1（`libssl.so.3`） | **发行版 1.1.1f（`libssl.so.1.1`）** |
-| Dockerfile 阶段 | base / builder / runtime | **base / runtime**（无需 builder） |
-| 运行时闭包 | — | **42 包** |
+| OpenSSL | 自编 3.6.1（`libssl.so.3`） | **Fedora 44 的 3.5.5（`libssl.so.3`）** |
+| Dockerfile 阶段 | base / builder / runtime | **单阶段 runtime**（基座里没有 dnf/rpm） |
+| 运行时闭包 | — | **约 44 包**（删掉 dnf/python3/rpm/krb5-libs/unbound-libs 等） |
+| 包管理命令 | dpkg | **无 rpm/dnf**；清单在 `/usr/share/kylin-packages.txt` |
 
 ### 基础镜像为什么得自建
 
@@ -327,9 +328,9 @@ CI 编译步骤装的是 `gcc` / `openssl-devel` 等**基础镜像里没有**的
 `dnf install ... || { write_kylin_repo; dnf clean all; dnf install ...; }`，
 install 失败也回退到 `gpgcheck=0` 重试。
 
-> 反过来，`Dockerfile.kylin` 的 runtime 阶段装的包（`ca-certificates` / `libstdc++` /
-> `libgcc` / `openssl-libs` / `alsa-lib`）基础镜像里**已经有了**，`dnf install` 是
-> no-op、根本不会触发签名校验，所以那里不需要回退。
+> 反过来，`Dockerfile.kylin` 现在**不装任何包**（运行基座里连 dnf 都没有），
+> `ca-certificates` / `libstdc++` / `libgcc` / `openssl-libs` / `alsa-lib` 都由
+> `build-kylin-base.sh` 的 `PACKAGE_SET=runtime` 直接装进基座，所以那里不需要回退。
 
 #### 成品镜像的源配置与签名校验（合规点）
 
@@ -350,13 +351,52 @@ install 失败也回退到 `gpgcheck=0` 重试。
 - **成品镜像**里只保留官方 `kylin_aarch64.repo` + 官方公钥（脚本末尾会删掉自建的 `kylin.repo`，并断言官方 repo 文件与公钥存在）。
 - `Dockerfile.kylin` 与 CI 的编译步骤都**优先用官方源**（gpgcheck=1），官方文件缺失或元数据拉取失败时才回退到自建源。
 
-### 麒麟版不用自编 OpenSSL 的原因
+### 安全扫描整改：删掉用不到的、升级用得到的
 
-Ubuntu 版的做法是「二进制链系统 OpenSSL 3.0.x（`libssl.so.3`）→ 运行期用自编 3.6.1 覆盖同 SONAME 的库」。这招在麒麟上**不成立** —— 麒麟自带 OpenSSL 1.1.1f，SONAME 是 `libssl.so.1.1`，与 `libssl.so.3` 是两套不同的 ABI，覆盖后没有任何东西会用到它。
+扫描器在原镜像上报了 7 个组件风险。**麒麟 V10 SP3 的 base + updates 两个通道里这些包已经是最新的**
+（拿到 primary_db 元数据后逐包核对过，没有任何更高版本，也没有 V10SP4/V11 通道），
+所以只能「删除 + 跨发行版覆盖」：
 
-所以麒麟版直接用发行版的 `openssl-libs 1.1.1f`（麒麟持续维护、已打 p37 补丁），二进制在麒麟内编译时链的就是 `libssl.so.1.1`，运行期自然对上。好处是**不需要 builder 阶段**，Dockerfile 简化为两阶段。
+| 包 | 原版本 | 处理 |
+|---|---|---|
+| `unbound-libs` | 1.11.0-22.ky10 | 删除 —— 依赖链 `rpm → gnupg2 → gnutls → unbound-libs` |
+| `krb5-libs` | 1.18.2-23.p01.ky10 | 删除 —— 依赖链 `python3 → libtirpc → krb5-libs` |
+| `glibc-all-langpacks` | 2.28-88.p26.ky10 | 删除 —— 麒麟 `glibc-common` 已提供 `glibc-langpack` |
+| `python3` | 3.7.9-44.ky10 | 删除 —— 运行期用不到（`dnf` 随之也不会装） |
+| `glibc` | 2.28 | 覆盖升级 → Fedora 44 的 **2.43**（要求 ≥ 2.42） |
+| `glibc-common` | 2.28 | 覆盖升级 → Fedora 44 的 **2.43**（要求 ≥ 2.39） |
+| `openssl-libs` | 1.1.1f | 覆盖升级 → Fedora 44 的 **3.5.5**（要求 `[3.5.5,3.6.0)`） |
 
-TLS 由 websocketpp 0.8.2 提供，只用到 `SSL_set_tlsext_host_name`（OpenSSL 1.0.2+ 就有），且 Ubuntu 那条流水线本来就用 OpenSSL 3.0.x 编过 —— 1.1.1f 只会更宽松，兼容性无风险。
+关键实现点（都是踩坑总结）：
+
+* **`PACKAGE_SET=builder|runtime`**：`runtime` 只装运行期闭包（约 44 包），
+  那些问题包**压根不装**（比装完再删干净，不会留孤儿文件）。
+* **`--oldpackage` 必须有**：麒麟的 `openssl-libs` 带 **epoch 1**（`1:1.1.1f-15.p37.ky10`），
+  Fedora 的 epoch 是 0 —— 不写这个开关，`rpm -U` 会认为 `3.5.5 < 1:1.1.1f` 并拒绝安装。
+* **`--nodeps` 必须有**：Fedora 的 requires 里有 `filesystem(unmerged-sbin-symlinks)`
+  这类麒麟没有的 capability；麒麟是 usrmerge 布局，实际文件路径完全对得上
+  （`/usr/lib64/libc.so.6`、`/usr/lib/ld-linux-aarch64.so.1`）。
+* **覆盖后要 `chroot /out /usr/bin/ldconfig`**：否则 `/etc/ld.so.cache` 还指向 `libc-2.28.so`。
+* **`/etc/nsswitch.conf` 要先备份**：麒麟的 glibc 包带它，Fedora 的 glibc 不带，`rpm -U` 会把它删掉。
+* **运行镜像里没有 rpm/dnf**：rpm 自身链 `libcrypto.so.1.1`，OpenSSL 升到 3 之后就废了。
+  所以包清单在构建时写进 `/usr/share/kylin-packages.txt`（`rpm --root=/out -qa --qf`），
+  `/var/lib/rpm/Packages`（bdb）保留给扫描器读。**CI 的断言一律读这份清单，不再调 `rpm`**。
+* **`coreutils` 的 7 个二进制会失效**：`md5sum` / `sha*sum` / `sort` 链 `libcrypto.so.1.1`；
+  其余 98 个可用。**容器内的脚本别用 `sort`**（宿主机上的 `sort` 不受影响）。
+* **Fedora 44 而不是 43/45**：43 的 openssl 是 3.5.1（差一点不达标），45 是 4.0.3（太激进）。
+
+### 麒麟版为什么 OpenSSL 也走「解包 /opt/ssl3」的路子
+
+运行镜像的 `openssl-libs` 已经是 3.5.5（`libssl.so.3`），所以二进制必须链 `libssl.so.3`。
+编译在 builder 基座（麒麟 gcc 7.3.0）里做，**不能**装麒麟的 `openssl-devel`（1.1.1f）——
+CI 于是把 Fedora 的 `openssl-libs` + `openssl-devel` 用
+`rpm --root=/opt/ssl3 -i --nodeps --noscripts` 解到 builder 的 `/opt/ssl3`，
+再用 `-DOPENSSL_ROOT_DIR=/opt/ssl3/usr` 交给 CMake。
+Fedora 的 `libssl.so.3` 只要求 `GLIBC_2.17` 符号（`readelf -V` 实测），
+所以它在麒麟 glibc 2.28 的 builder 里也能正常链接与 `ldd`（`ldd` 时要给
+`LD_LIBRARY_PATH=/opt/ssl3/usr/lib64`，因为麒麟自己的 `/usr/lib64` 里没有它）。
+
+TLS 由 websocketpp 0.8.2 提供，只用到 `SSL_set_tlsext_host_name`（OpenSSL 1.0.2+ 就有）。
 
 ### 麒麟版的 ABI 约束
 
@@ -420,6 +460,13 @@ denied: installation not allowed to Write organization package
 如果目标 CPU 包含龙芯，本方案不适用，阻塞点有四个：Microsoft 不提供 LoongArch64 的 ONNX Runtime 预编译二进制；仓库里的 ffmpeg 只有 linux64/linuxarm64；Dockerfile 的 OpenSSL Configure 目标只映射了 x86_64/aarch64；CI 没有 LoongArch runner（只能 QEMU 模拟，编 ORT 极慢）。
 
 ### 冒烟测试断言踩过的坑
+
+> **注意（现状已变）**：运行镜像里现在**没有 `rpm` 命令**了（安全扫描整改后包
+> 管理器不再安装），下面的 `rpm -qa` 相关写法是**历史记录**。现在的断言从
+> `/usr/share/kylin-packages.txt`（构建时用 `rpm --root=/out -qa --qf` 写入镜像）
+> 读包清单，再用 `sed -E 's/-[0-9].*$//'` 取纯包名做匹配 —— 同样的「必须取纯包名」
+> 道理仍然成立，见上面「安全扫描整改」一节。
+
 
 **1. `elfutils` / `pkgconf` 不是编译工具链，不该进黑名单。**
 首次构建在 `test-image-kylin` 的「无编译工具链」断言上失败：
