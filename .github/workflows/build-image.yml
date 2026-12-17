@@ -635,12 +635,19 @@ jobs:
               ln -sfn /usr/lib64   /opt/ffmpeg/lib
 
               # --- 编译 ---
+              # 注意：**不要**加 -Wno-error=missing-template-keyword ——
+              # 该警告 GCC 13 才引入，openEuler 24.03 的 gcc 是 12.3.1，不认识它；
+              # 而 GCC 对未知的 -Wno-error=X 是直接报 error（不是静默忽略）：
+              #   cc1plus: error: '-Wno-error=X': no option '-WX'
+              # 会让 cmake 的 "Check for working CXX compiler" 直接失败。
+              # 构建路径里并没有 -Werror（只有 third_party 的 ci.cmake 与 Fuzzer
+              # 测试用，都不参与构建），所以这些 -Wno-error=* 纯属防御性，去掉无影响。
               cmake -S src/websocket -B build \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DENABLE_PORTAUDIO=OFF \
                 -DONNXRUNTIME_DIR=/src/onnxruntime-linux-aarch64-1.17.1 \
                 -DFFMPEG_DIR=/opt/ffmpeg \
-                -DCMAKE_CXX_FLAGS="-Wno-error=missing-template-keyword -Wno-error -Wno-error=unused-but-set-variable -Wno-error=deprecated-declarations -I /src/onnxruntime-linux-aarch64-1.17.1/include"
+                -DCMAKE_CXX_FLAGS="-Wno-error -Wno-error=unused-but-set-variable -Wno-error=deprecated-declarations -I /src/onnxruntime-linux-aarch64-1.17.1/include"
               cmake --build build --parallel "$(nproc)"
 
               # --- ABI 上限断言 ---
@@ -996,11 +1003,19 @@ jobs:
               }
 
               # --- 编译 ---
+              # 注意：**不要**加 -Wno-error=missing-template-keyword ——
+              # 该警告 GCC 13 才引入，麒麟 V10 SP3 的 gcc 是 7.3.0，不认识它；
+              # 而 GCC 对未知的 -Wno-error=X 是直接报 error（不是静默忽略）：
+              #   cc1plus: error: '-Wno-error=missing-template-keyword':
+              #           no option '-Wmissing-template-keyword'
+              # 首次构建就因此挂在 "Check for working CXX compiler: broken"。
+              # 构建路径里并没有 -Werror（只有 third_party 的 ci.cmake 与 Fuzzer
+              # 测试用，都不参与构建），所以这些 -Wno-error=* 纯属防御性，去掉无影响。
               cmake -S src/websocket -B build \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DENABLE_PORTAUDIO=OFF \
                 -DONNXRUNTIME_DIR=/src/onnxruntime-linux-aarch64-1.17.1 \
-                -DCMAKE_CXX_FLAGS="-Wno-error=missing-template-keyword -Wno-error -Wno-error=unused-but-set-variable -Wno-error=deprecated-declarations -I /src/onnxruntime-linux-aarch64-1.17.1/include"
+                -DCMAKE_CXX_FLAGS="-Wno-error -Wno-error=unused-but-set-variable -Wno-error=deprecated-declarations -I /src/onnxruntime-linux-aarch64-1.17.1/include"
               cmake --build build --parallel "$(nproc)"
 
               # --- ABI 上限断言 ---
