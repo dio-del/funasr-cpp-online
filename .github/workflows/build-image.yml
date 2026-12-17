@@ -651,7 +651,8 @@ jobs:
             echo "--- 关键包 ---"
             grep -E "^(glibc|glibc-common|openssl-libs|libstdc\+\+)-" /usr/share/kylin-packages.txt
             echo "--- 应已删除的组件（必须为空）---"
-            if grep -qE "^(python3|dnf|rpm|unbound-libs|krb5-libs|glibc-all-langpacks)-" \
+            # python 用前缀匹配（python3 / python-setuptools / python-pip-wheel）
+            if grep -qE "^(python|dnf|rpm|unbound-libs|krb5-libs|glibc-all-langpacks|libtirpc|libnsl2)" \
                  /usr/share/kylin-packages.txt; then
               echo "仍有应删除的组件" >&2; exit 1
             fi
@@ -1011,11 +1012,13 @@ jobs:
 
       - name: Assert the 7 scanner findings are resolved
         # 安全扫描在**原镜像**上报的 7 个发现，本镜像的处理方式：
-        #   删掉（运行期用不到的组件，现在压根不装）：
-        #     unbound-libs        1.11.0-22.ky10  <- 只有 rpm->gnupg2->gnutls 需要
-        #     krb5-libs           1.18.2-23.ky10  <- 只有 python3->libtirpc 需要
-        #     glibc-all-langpacks 2.28-88.ky10    <- glibc-common 已提供 glibc-langpack
-        #     python3             3.7.9-44.ky10   <- 运行期用不到
+        #   删掉（运行期用不到的组件）：
+        #     unbound-libs        1.11.0-22.ky10  <- 只有 rpm->gnupg2->gnutls 需要（压根没装）
+        #     glibc-all-langpacks 2.28-88.ky10    <- glibc-common 已提供 glibc-langpack（没装）
+        #     krb5-libs           1.18.2-23.ky10  <- 先被传递依赖拖进来，再 rpm -e 删掉
+        #     python3             3.7.9-44.ky10   <- 同上
+        #       （链：openssl-libs -> crypto-policies --requires--> /usr/bin/python3
+        #         -> python3 requires libnsl2 + libtirpc，libtirpc requires krb5-libs）
         #   升级（用 Fedora 44 的同名 RPM 覆盖安装）：
         #     glibc         2.28   -> 2.43    （要求 >= 2.42）
         #     glibc-common  2.28   -> 2.43    （要求 >= 2.39）
@@ -1025,13 +1028,19 @@ jobs:
           test -s /tmp/pkgs.txt
 
           echo "==> 应当已被删除的组件（扫描器就是靠这些包在 rpmdb 里的记录发难的）"
-          for gone in python3 dnf rpm unbound-libs krb5-libs glibc-all-langpacks; do
-            if grep -qE "^${gone}-[0-9]" /tmp/pkgs.txt; then
-              echo "::error::${gone} 仍留在运行镜像里"
-              grep -E "^${gone}-[0-9]" /tmp/pkgs.txt
+          # 这里要连 python 系全部（python3 / python-setuptools / python-pip-wheel）
+          # 以及 libtirpc / libnsl2 一起断言 —— 它们是被 python3 拉进来的孤儿，
+          # 也一并被 rpm -e 删掉。python 用前缀匹配（包名有 python3 / python-xxx
+          # 多种形态），其余用精确名字（^name- 或 ^name 结尾）。
+          for pat in '^python' '^dnf(-|$)' '^rpm(-|$)' '^unbound-libs(-|$)' \
+                     '^krb5-libs(-|$)' '^glibc-all-langpacks(-|$)' \
+                     '^libtirpc(-|$)' '^libnsl2(-|$)'; do
+            if grep -qE "$pat" /tmp/pkgs.txt; then
+              echo "::error::应已删除的包仍在运行镜像里（pattern $pat）"
+              grep -E "$pat" /tmp/pkgs.txt
               exit 1
             fi
-            echo "    OK: ${gone} 不在镜像里"
+            echo "    OK: 不在镜像里  $pat"
           done
 
           echo "==> 应当已被升级的组件"

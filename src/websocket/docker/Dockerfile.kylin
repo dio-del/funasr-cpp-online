@@ -5,11 +5,15 @@
 # 基础镜像由 src/websocket/docker/build-kylin-base.sh 的
 # **PACKAGE_SET=runtime** 模式产出（funasr-kylin-base:10-sp3），它做两件事：
 #
-#   1. 删除运行期用不到的组件（这些包根本不会被安装，扫描器自然扫不到）：
-#        dnf / python3 / rpm      —— 包管理器
-#        krb5-libs                —— 只有 python3 的 libtirpc 需要
-#        unbound-libs             —— 只有 rpm -> gnupg2 -> gnutls 需要
-#        glibc-all-langpacks      —— 麒麟 glibc-common 已提供 glibc-langpack
+#   1. 删除运行期用不到的组件（扫描器自然扫不到）：
+#        dnf / rpm                —— 包管理器，根本不装
+#        unbound-libs             —— 只有 rpm -> gnupg2 -> gnutls 需要，根本不装
+#        glibc-all-langpacks      —— 麒麟 glibc-common 已提供 glibc-langpack，不装
+#        python3 / krb5-libs      —— **会被传递依赖拖进来**（openssl-libs 强制
+#          requires crypto-policies，而 crypto-policies 的 requires 里有
+#          /usr/bin/python3；python3 又经 libnsl2 + libtirpc 拉进 krb5-libs），
+#          所以装完之后用 rpm -e --nodeps 精确卸掉
+#          python* / krb5-libs / libtirpc / libnsl2 这一串
 #
 #   2. 升级留在运行期使用的组件（麒麟 V10 SP3 源里没有更高版本，
 #      改用 Fedora 44 的同名 RPM 覆盖安装，rpm -U 同时更新 rpmdb 记录）：
@@ -87,10 +91,10 @@ RUN set -eu; \
     ldd --version | head -1; \
     grep -E '^(glibc|glibc-common|openssl-libs|libstdc\+\+|libgcc|alsa-lib)-' \
       /usr/share/kylin-packages.txt; \
-    if grep -qE '^(python3|dnf|rpm|unbound-libs|krb5-libs|glibc-all-langpacks)-' \
+    if grep -qE '^(python|dnf|rpm|unbound-libs|krb5-libs|glibc-all-langpacks|libtirpc|libnsl2)' \
          /usr/share/kylin-packages.txt; then \
       echo "ERROR: 基座里仍有应删除的组件"; \
-      grep -E '^(python3|dnf|rpm|unbound-libs|krb5-libs|glibc-all-langpacks)-' \
+      grep -E '^(python|dnf|rpm|unbound-libs|krb5-libs|glibc-all-langpacks|libtirpc|libnsl2)' \
         /usr/share/kylin-packages.txt; \
       exit 1; \
     fi

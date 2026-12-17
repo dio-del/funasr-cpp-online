@@ -163,7 +163,7 @@ openssl-3.6.1.tar.gz
 | gcc / libstdc++ | 13.3 → `GLIBCXX_3.4.32` | **7.3.0 → `GLIBCXX_3.4.24`** |
 | OpenSSL | 自编 3.6.1（`libssl.so.3`） | **Fedora 44 的 3.5.5（`libssl.so.3`）** |
 | Dockerfile 阶段 | base / builder / runtime | **单阶段 runtime**（基座里没有 dnf/rpm） |
-| 运行时闭包 | — | **约 44 包**（删掉 dnf/python3/rpm/krb5-libs/unbound-libs 等） |
+| 运行时闭包 | — | **约 73 包**（dnf 实装 79 → `rpm -e` 掉 6 个 python*/krb5-libs/libtirpc/libnsl2） |
 | 包管理命令 | dpkg | **无 rpm/dnf**；清单在 `/usr/share/kylin-packages.txt` |
 
 ### 基础镜像为什么得自建
@@ -359,18 +359,30 @@ install 失败也回退到 `gpgcheck=0` 重试。
 
 | 包 | 原版本 | 处理 |
 |---|---|---|
-| `unbound-libs` | 1.11.0-22.ky10 | 删除 —— 依赖链 `rpm → gnupg2 → gnutls → unbound-libs` |
-| `krb5-libs` | 1.18.2-23.p01.ky10 | 删除 —— 依赖链 `python3 → libtirpc → krb5-libs` |
-| `glibc-all-langpacks` | 2.28-88.p26.ky10 | 删除 —— 麒麟 `glibc-common` 已提供 `glibc-langpack` |
-| `python3` | 3.7.9-44.ky10 | 删除 —— 运行期用不到（`dnf` 随之也不会装） |
+| `unbound-libs` | 1.11.0-22.ky10 | 删除 —— 未安装（链 `rpm → gnupg2 → gnutls`，rpm 不在 runtime 里） |
+| `krb5-libs` | 1.18.2-23.p01.ky10 | 删除 —— 被传递依赖拉进来，装完 `rpm -e` |
+| `glibc-all-langpacks` | 2.28-88.p26.ky10 | 删除 —— 未安装（麒麟 `glibc-common` 已提供 `glibc-langpack`） |
+| `python3` | 3.7.9-44.ky10 | 删除 —— 被传递依赖拉进来，装完 `rpm -e` |
 | `glibc` | 2.28 | 覆盖升级 → Fedora 44 的 **2.43**（要求 ≥ 2.42） |
 | `glibc-common` | 2.28 | 覆盖升级 → Fedora 44 的 **2.43**（要求 ≥ 2.39） |
 | `openssl-libs` | 1.1.1f | 覆盖升级 → Fedora 44 的 **3.5.5**（要求 `[3.5.5,3.6.0)`） |
 
 关键实现点（都是踩坑总结）：
 
-* **`PACKAGE_SET=builder|runtime`**：`runtime` 只装运行期闭包（约 44 包），
-  那些问题包**压根不装**（比装完再删干净，不会留孤儿文件）。
+* **`PACKAGE_SET=builder|runtime`**：`runtime` 只装运行期闭包。
+  但注意：**python3 / krb5-libs 不是「不装就没有」—— 它们会被传递依赖拖进来**。
+  CI 第一次跑 runtime 基座时暴露的链（**文件依赖也算 requires**，元数据里在
+  `files` 表而不在 `provides` 表，所以纯按 capability 搜是搜不到的）：
+  ```
+  openssl-libs（麒麟版，强制 requires）-> crypto-policies
+  crypto-policies --requires--> /usr/bin/python3      ← 元凶
+  python3 --requires--> libnsl2 + libtirpc
+  libtirpc --requires--> krb5-libs（libkrb5.so.3 等）
+  ```
+  所以 dnf 实际会装 **79** 个包；随后用 `rpm --root=/out -e --nodeps --noscripts`
+  精确卸掉 `python*` / `krb5-libs` / `libtirpc` / `libnsl2`（共 6 个），剩 **73** 个。
+  `--nodeps` 是必须的（`crypto-policies` 的 requires 里仍写着 `/usr/bin/python3`）；
+  `crypto-policies` 本身保留 —— 它提供的 `/etc/crypto-policies/**` 仍被 OpenSSL 3 读取。
 * **`--oldpackage` 必须有**：麒麟的 `openssl-libs` 带 **epoch 1**（`1:1.1.1f-15.p37.ky10`），
   Fedora 的 epoch 是 0 —— 不写这个开关，`rpm -U` 会认为 `3.5.5 < 1:1.1.1f` 并拒绝安装。
 * **`--nodeps` 必须有**：Fedora 的 requires 里有 `filesystem(unmerged-sbin-symlinks)`

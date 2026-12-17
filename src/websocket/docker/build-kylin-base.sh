@@ -42,14 +42,18 @@
 #       只用于 CI 里**编译**（编译基座必须与运行基座同为麒麟 ABI），
 #       不会被交付给客户。
 #
-#   runtime（约 44 个包，交付基座）
+#   runtime（约 73 个包，交付基座。实测 dnf 会装 79 个，再 rpm -e 掉 6 个）
 #       只装运行期真正用到的包，并做两件事：
-#         1) **删除**用不到的组件 —— 它们本来就不装，所以安全扫描器
-#            根本看不到这些包：
-#              dnf / python3 / rpm    （包管理器，运行期不需要）
-#              krb5-libs              （只有 python3 的 libtirpc 需要）
-#              unbound-libs           （只有 rpm -> gnupg2 -> gnutls 需要）
-#              glibc-all-langpacks    （麒麟 glibc-common 已提供 glibc-langpack）
+#         1) **删除**用不到的组件：
+#              dnf / rpm              （包管理器，运行期不需要 —— 根本没装）
+#              unbound-libs           （只有 rpm -> gnupg2 -> gnutls 需要 —— 没装）
+#              glibc-all-langpacks    （麒麟 glibc-common 已提供 glibc-langpack —— 没装）
+#              python3 / krb5-libs    （**会被传递依赖拖进来**：麒麟 openssl-libs
+#                                      要求 crypto-policies，而 crypto-policies 的
+#                                      requires 里有 /usr/bin/python3；
+#                                      python3 又经 libnsl2 + libtirpc 拉进 krb5-libs。
+#                                      → 装完后用 rpm -e --nodeps 精确删掉这一串：
+#                                        python* / krb5-libs / libtirpc / libnsl2）
 #         2) **升级**留在运行期使用的组件 —— 麒麟 V10 SP3 源里没有更高
 #            版本，改用 Fedora 44 的同名 RPM 直接覆盖安装（rpm -U 会同时
 #            更新 rpmdb 记录）：
@@ -313,16 +317,19 @@ EOF
     # 显式列出它，保证成品镜像里一定有官方源配置。
     if [ "$PACKAGE_SET" = "runtime" ]; then
       # ---------------------------------------------------------------
-      # runtime：只装运行期真正用到的包（闭包约 44 个）
+      # runtime：只装运行期真正用到的包（闭包约 79 个，之后还会 rpm -e 掉 6 个）
       #
-      # 故意**不装**这些（它们都在安全扫描的问题清单里，且运行期用不到）：
-      #   dnf / python3 / rpm    —— 包管理器，运行期不需要
-      #   krb5-libs              —— 只有 python3 的 libtirpc 需要
+      # 故意**不写进 install 列表**的（都在安全扫描的问题清单里，运行期用不到）：
+      #   dnf / rpm              —— 包管理器，运行期不需要
       #   unbound-libs           —— 只有 rpm -> gnupg2 -> gnutls 需要
       #   glibc-all-langpacks    —— 麒麟的 glibc-common 已提供 glibc-langpack
       #   gnupg2 / gnutls / curl / libcurl 等间接依赖同样不会进来
-      # 这些包在 rootfs 里**根本不存在**，扫描器自然扫不到 —— 这比装完再删
-      # 干净（装完再删容易残留孤儿文件）。
+      #
+      # 但 python3 / krb5-libs **仍会被传递依赖拖进来**（CI 实测）：
+      # 麒麟 openssl-libs 强制 requires crypto-policies，而 crypto-policies 的
+      # requires 里有 /usr/bin/python3；python3 又 requires libnsl2 + libtirpc，
+      # libtirpc requires krb5-libs。所以装完之后做一次精确卸载（见下方
+      # 「精确删除被传递依赖拖进来的组件」）。
       # ---------------------------------------------------------------
       # 第一批：让 rootfs 里先有 shell + 官方 GPG 公钥 + 官方 repo 文件，
       # 后续事务的 %post 才有东西可用（与 builder 模式同理）。
@@ -379,6 +386,46 @@ EOF
             libgcc \
             tzdata \
             ncurses >&2
+    fi
+
+    # ---------------------------------------------------------------------
+    # runtime：精确删除被「传递依赖」拖进来的问题组件
+    #
+    # 实测（CI 第一次跑 runtime 基座时暴露的）：虽然我们没有把 python3 /
+    # krb5-libs 写进任何 install 列表，它们还是被拉进来了 —— **文件依赖**
+    # 也算 requires，所以我们没搜到的那条链是这样的：
+    #     openssl-libs（麒麟版，强制 requires）-> crypto-policies
+    #     crypto-policies --requires--> /usr/bin/python3      ← 元凶
+    #     python3 --requires--> libnsl2 + libtirpc
+    #     libtirpc --requires--> krb5-libs（libkrb5.so.3 等）
+    # python3 和 krb5-libs 都在安全扫描的问题清单里，运行期也都用不到，
+    # 所以装完之后用 rpm -e 精确卸掉这一整串：
+    #   python* / krb5-libs / libtirpc / libnsl2
+    #
+    # 为什么 --nodeps：
+    #   crypto-policies 的 requires 里仍写着 /usr/bin/python3，
+    #   不做依赖检查才删得掉。它只是个配置文件包，删 python3 不影响它已经
+    #   装好的 /etc/crypto-policies/**（openssl 3 仍会读这些策略）。
+    #   libnsl2 只被 python3 / pam / samba 需要 —— 在我们这套最小集里都是
+    #   要删的（pam 根本没装），所以它也是孤儿。
+    #
+    # 为什么 --noscripts：这几个都是纯文件包，脚本无需执行（也避免脚本
+    # 自己去调 /usr/bin/python3 —— 删到一半 python 没了会报错）。
+    #
+    # 放在 Fedora 覆盖之前只是为了让流程「装完就清」，顺序不影响结果。
+    # ---------------------------------------------------------------------
+    if [ "$PACKAGE_SET" = "runtime" ]; then
+      REMOVE_LIST="$(rpm --root=/out -qa --qf "%{NAME}\n" \
+        | grep -E "^(python|krb5-libs$|libtirpc$|libnsl2$)" | sort -u || true)"
+      if [ -n "$REMOVE_LIST" ]; then
+        echo "==> 精确删除被传递依赖拖进来的组件：" >&2
+        printf "    %s\n" $REMOVE_LIST >&2
+        rpm --root=/out -e --noscripts --nodeps $REMOVE_LIST >&2
+      fi
+      echo "==> 删除后仍残留的 python / krb5-libs / libtirpc / libnsl2：" >&2
+      (rpm --root=/out -qa --qf "%{NAME}\n" \
+        | grep -E "^(python|krb5-libs$|libtirpc$|libnsl2$)" >&2) \
+        || echo "    (无)" >&2
     fi
 
     # ---------------------------------------------------------------------
@@ -620,7 +667,9 @@ if [ "$PACKAGE_SET" = "runtime" ]; then
     grep -E "^(glibc|glibc-common|openssl-libs|libstdc\+\+|libgcc|kylin-release|alsa-lib)-" \
       /usr/share/kylin-packages.txt
     echo "--- 已删除的组件（应为空）---"
-    grep -E "^(python3|dnf|rpm|unbound-libs|krb5-libs|glibc-all-langpacks)-" \
+    # 注意 python 要用前缀匹配：包名有 python3 / python-setuptools /
+    # python-pip-wheel 多种形态，写成 ^python- 会漏掉 python3。
+    grep -E "^(python|dnf|rpm|unbound-libs|krb5-libs|glibc-all-langpacks|libtirpc|libnsl2)" \
       /usr/share/kylin-packages.txt && {
       echo "错误: 仍有应删除的组件留在镜像里" >&2; exit 1; } || echo "    (无)"
     echo "--- 官方 repo 文件与 GPG key ---"

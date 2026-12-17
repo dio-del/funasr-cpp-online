@@ -194,7 +194,8 @@ docker save funasr-arm64-20260923-djh:latest | gzip > funasr-arm64-20260923-djh.
 > **运行镜像里的关键组件版本**（已按安全扫描要求升级，见下「安全扫描整改」）：
 > glibc **2.43**、glibc-common **2.43**、openssl-libs **3.5.5**（`libssl.so.3`）、
 > libstdc++ 7.3.0（`GLIBCXX_3.4.24`）；镜像里**没有** dnf / rpm / python3 /
-> krb5-libs / unbound-libs / glibc-all-langpacks（运行期用不到，故不安装）。
+> krb5-libs / unbound-libs / glibc-all-langpacks（运行期用不到，未安装或装完即卸载）。
+> 最终包清单固定写在镜像内的 `/usr/share/kylin-packages.txt`（约 73 个包）。
 
 ## 拉取镜像
 ```bash
@@ -292,7 +293,7 @@ docker build -f src/websocket/docker/Dockerfile.kylin \
 - **基础镜像需自建**：麒麟容器镜像受限访问，官方 yum 源公开可用，脚本用引导容器 + `dnf --installroot` 产出真正的麒麟 V10 SP3 rootfs。
 - **二进制必须在麒麟内编译**：Ubuntu 24.04 编出的二进制需要 `GLIBC_2.34` + `GLIBCXX_3.4.32`，麒麟（glibc 2.28 / libstdc++ 7.3.0）跑不了。CI 有 ABI 上限断言守着（`GLIBC_ <= 2.28`、`GLIBCXX_ <= 3.4.24`）。
 - **OpenSSL 用 Fedora 44 的 3.5.5**（`libssl.so.3`）—— 麒麟 V10 SP3 源自带的 1.1.1f 达不到安全扫描要求（见下节），所以运行基座里用 Fedora 的同名 RPM 覆盖安装；编译时把同名 `openssl-libs` + `openssl-devel` 解包到 builder 镜像的 `/opt/ssl3`，通过 `-DOPENSSL_ROOT_DIR` 交给 CMake，二进制链的就是 `libssl.so.3`。TLS 由 websocketpp 提供，兼容性已核实。
-- **运行镜像不含任何编译工具链/开发包**：运行时依赖闭包约 44 个包，零 `gcc` / `make` / `*-devel`；CI 会扫描所有 `.so` 的 `ldd` 结果，出现 `not found` 即失败。
+- **运行镜像不含任何编译工具链/开发包**：运行时依赖闭包约 73 个包，零 `gcc` / `make` / `*-devel`；CI 会扫描所有 `.so` 的 `ldd` 结果，出现 `not found` 即失败。
 - 两条流水线互不影响：Ubuntu（amd64/arm64）、银河麒麟（arm64）。
 
 ## 安全扫描整改（7 个发现）
@@ -301,15 +302,23 @@ docker build -f src/websocket/docker/Dockerfile.kylin \
 
 | 包 | 原版本 | 处理 | 结果 |
 |---|---|---|---|
-| `unbound-libs` | 1.11.0-22.ky10 | **删除**（只被 `rpm → gnupg2 → gnutls` 需要） | 不存在 |
-| `krb5-libs` | 1.18.2-23.ky10 | **删除**（只被 `python3 → libtirpc` 需要） | 不存在 |
-| `glibc-all-langpacks` | 2.28-88.p26.ky10 | **删除**（麒麟 `glibc-common` 已提供 `glibc-langpack`） | 不存在 |
-| `python3` | 3.7.9-44.se.01.p09.ky10 | **删除**（运行期用不到，随之 `dnf` 也不会装） | 不存在 |
+| `unbound-libs` | 1.11.0-22.ky10 | **删除**（只被 `rpm → gnupg2 → gnutls` 需要 → 未安装） | 不存在 |
+| `krb5-libs` | 1.18.2-23.p01.ky10 | **删除**（传递依赖拉入，装完 `rpm -e`） | 不存在 |
+| `glibc-all-langpacks` | 2.28-88.p26.ky10 | **删除**（麒麟 `glibc-common` 已提供 `glibc-langpack` → 未安装） | 不存在 |
+| `python3` | 3.7.9-44.se.01.p09.ky10 | **删除**（传递依赖拉入，装完 `rpm -e`） | 不存在 |
 | `glibc` | 2.28-88.p26.ky10 | **升级** → Fedora 44 | 2.43（要求 ≥ 2.42） |
 | `glibc-common` | 2.28-88.p26.ky10 | **升级** → Fedora 44 | 2.43（要求 ≥ 2.39） |
 | `openssl-libs` | 1.1.1f-15.p37.ky10 | **升级** → Fedora 44 | 3.5.5（要求 `[3.5.5, 3.6.0)`） |
 
 > **为什么是 Fedora 44**：它同时满足全部版本区间（Fedora 43 的 openssl 是 3.5.1，差一点点；45 是 4.0.3，太激进）。
+> **python3 / krb5-libs 为什么「装完还要卸」**：它们不在任何安装列表里，但会被**传递依赖**拖进来 ——
+> 麒麟的 `openssl-libs` 强制 requires `crypto-policies`，而 `crypto-policies` 的 requires 里有
+> `/usr/bin/python3`（文件依赖）；`python3` 又 requires `libnsl2` + `libtirpc`，`libtirpc` requires
+> `krb5-libs`。所以 runtime 模式在 dnf 装完之后（实际装 79 个包）用
+> `rpm -e --nodeps --noscripts` 精确卸掉 `python*` / `krb5-libs` / `libtirpc` / `libnsl2` 这 6 个包，
+> 最终 73 个包。`crypto-policies` 的配置文件保留（它引用的 `/usr/bin/python3` 已删 —— 只是元数据悬空，
+> 运行期不调它，`/etc/crypto-policies/**` 仍被 OpenSSL 3 正常读取）。
+>
 > 覆盖用 `rpm --root=/out -U --oldpackage --nodeps --replacefiles --noscripts`（`--oldpackage` 是因为麒麟的
 > `openssl-libs` 带 epoch 1，Fedora 的 epoch 是 0，不写这个开关 rpm 会当成「降级」拒装）。
 >
