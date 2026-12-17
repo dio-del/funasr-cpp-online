@@ -727,25 +727,37 @@ jobs:
               # 或者官方元数据拉不下来，install 就会硬失败 —— 所以这里
               # 必须兜一层回退（改用自建源 gpgcheck=0 重试）。
               dnf install -y --setopt=install_weak_deps=False \
-                gcc gcc-c++ make cmake perl tar gzip git which file || {
+                gcc gcc-c++ make cmake perl tar gzip git which file cpio || {
                 echo "==> 官方源（gpgcheck=1）安装失败，回退到自建源（gpgcheck=0）重试"
                 write_kylin_repo
                 dnf clean all
                 dnf install -y --setopt=install_weak_deps=False \
-                  gcc gcc-c++ make cmake perl tar gzip git which file
+                  gcc gcc-c++ make cmake perl tar gzip git which file cpio
               }
 
               # --- OpenSSL 3.5.5（Fedora 44）头文件 + 库解到 /opt/ssl3 ---
               # 不用麒麟的 openssl-devel 1.1.1f：运行镜像里的 openssl-libs
               # 已被覆盖成 3.5.5（libssl.so.3），二进制必须链同一个 SONAME。
-              # rpm -i --root 只解包、不跑脚本（--noscripts），也不会污染
-              # 麒麟自己的 /usr/lib64；--dbpath 是相对 --root 的路径。
-              mkdir -p /opt/ssl3/var/lib/rpm
-              rpm --root=/opt/ssl3 --dbpath=/var/lib/rpm --initdb
-              rpm --root=/opt/ssl3 -i --nodeps --noscripts --nosignature \
-                --dbpath=/var/lib/rpm \
-                /src/fedora-rpms/openssl-libs-3.5.5-1.fc44.aarch64.rpm \
-                /src/fedora-rpms/openssl-devel-3.5.5-1.fc44.aarch64.rpm
+              #
+              # 解包**不用 rpm -i --root**：麒麟 builder 镜像里的 rpm 带 IMA
+              # 事务插件（/usr/lib/rpm/macros 里 %__transaction_ima =
+              # %{__plugindir}/ima.so，内核/容器不支持 security.ima xattr），
+              # 解包时会尝试给每个文件打 IMA 签名然后必然失败：
+              #   error: ima: could not apply signature on '...': Operation not permitted
+              #   error: Plugin ima: hook fsm_file_prepare failed
+              #   error: unpacking of archive failed on file ...: cpio: (error 0x2)
+              # 实测麒麟 rpm 4.15.1 **不支持 --noplugins**（二进制里没该选项）。
+              # 所以改用 rpm2cpio | cpio -id 直接解包 —— 不走 rpm 事务、
+              # 不加载任何插件、也不需要初始化 rpmdb。
+              # （rpm 的 requires 里有 libzstd.so.1，能解 Fedora 的 zstd payload）
+              mkdir -p /opt/ssl3
+              (
+                cd /opt/ssl3
+                rpm2cpio /src/fedora-rpms/openssl-libs-3.5.5-1.fc44.aarch64.rpm \
+                  | cpio -idmu --quiet
+                rpm2cpio /src/fedora-rpms/openssl-devel-3.5.5-1.fc44.aarch64.rpm \
+                  | cpio -idmu --quiet
+              )
               # Fedora 的库在 usr/lib64，而 CMake 的 FindOpenSSL 默认找
               # ${OPENSSL_ROOT_DIR}/lib —— 补一个 lib -> lib64 的软链接。
               ln -sfn lib64 /opt/ssl3/usr/lib

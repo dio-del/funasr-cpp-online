@@ -401,9 +401,29 @@ install 失败也回退到 `gpgcheck=0` 重试。
 
 运行镜像的 `openssl-libs` 已经是 3.5.5（`libssl.so.3`），所以二进制必须链 `libssl.so.3`。
 编译在 builder 基座（麒麟 gcc 7.3.0）里做，**不能**装麒麟的 `openssl-devel`（1.1.1f）——
-CI 于是把 Fedora 的 `openssl-libs` + `openssl-devel` 用
-`rpm --root=/opt/ssl3 -i --nodeps --noscripts` 解到 builder 的 `/opt/ssl3`，
+CI 于是把 Fedora 的 `openssl-libs` + `openssl-devel` 解到 builder 的 `/opt/ssl3`，
 再用 `-DOPENSSL_ROOT_DIR=/opt/ssl3/usr` 交给 CMake。
+
+**解包不能用 `rpm -i --root=/opt/ssl3`**（踩过）：麒麟 builder 镜像里的 rpm 带
+**IMA 事务插件**（`/usr/lib/rpm/macros` 里 `%__transaction_ima` = `%{__plugindir}/ima.so`），
+解包时会尝试给每个文件写 `security.ima` xattr，容器里必然失败：
+
+```
+error: ima: could not apply signature on '/usr/lib64/engines-3/afalg.so;6b239a5f': Operation not permitted
+error: Plugin ima: hook fsm_file_prepare failed
+error: unpacking of archive failed on file /usr/lib64/engines-3/afalg.so;6b239a5f: cpio: (error 0x2)
+error: openssl-libs-1:3.5.5-1.fc44.aarch64: install failed
+```
+
+实测麒麟 **rpm 4.15.1 不支持 `--noplugins`**（二进制里没这个选项）。
+所以改成 `rpm2cpio … | cpio -idmu --quiet` 直接解包 —— 不走 rpm 事务、不加载任何插件、
+不用 `--initdb`。`cpio` 要装进 builder（`dnf install` 列表里已加）。
+`rpm2cpio` 的 `DT_NEEDED` 有 `libzstd.so.1` → 能解 Fedora 的 zstd payload（实测确认）。
+
+> 注意：**同一个坑只在 builder（麒麟 rpm）里出现**。`build-kylin-base.sh` 里那次
+> `rpm --root=/out -U ...` 跑在 openEuler 20.03 引导容器里，那个 rpm 不带 IMA 插件，
+> 所以不受影响（CI 上一轮已经验证它成功）。
+
 Fedora 的 `libssl.so.3` 只要求 `GLIBC_2.17` 符号（`readelf -V` 实测），
 所以它在麒麟 glibc 2.28 的 builder 里也能正常链接与 `ldd`（`ldd` 时要给
 `LD_LIBRARY_PATH=/opt/ssl3/usr/lib64`，因为麒麟自己的 `/usr/lib64` 里没有它）。
